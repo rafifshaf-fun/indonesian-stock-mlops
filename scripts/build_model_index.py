@@ -8,8 +8,9 @@ this command and training produce the same file shape and share the same
 "never write an empty index" guard.
 
 A model whose ticker cannot be resolved from MLflow metadata is reported at
-``warning``.  The script **exits non-zero when a ticker in the universe is left
-without a model** — never merely because a logged-model folder from an earlier
+``warning``.  The index maps every ticker ever listed that has a model, ex-members
+included (the universe decides what is served, not the index).  The script
+**exits non-zero when a current or announced member is left without a model** — never merely because a logged-model folder from an earlier
 retrain could not be resolved, since those folders outlive the run ids a fresh
 tracking DB keeps and can never be resolved by anything this command does.  It
 never falls back to guessing a ticker from the model's own feature names against
@@ -29,7 +30,9 @@ import mlflow
 import yaml
 
 import model_store
-from config import MLFLOW_DB, TICKERS, get_logger
+from config import MLFLOW_DB, get_logger
+from market_calendar import wib_today
+from universe import get_universe
 
 logger = get_logger(__name__)
 
@@ -74,8 +77,10 @@ def build_index() -> int:
     """Write the index and return the process exit status.
 
     Returns:
-        ``0`` when every ticker in the universe is mapped; ``1`` when any ticker
-        in the universe is left without a model.
+        ``0`` when every current or announced member (``members_from(wib_today())``)
+        is mapped; ``1`` when any of them is left without a model.  A ticker that
+        has left the index is mapped when it has a model, but never fails the
+        command when it has none.
 
     **The criterion is the universe, not the folders on disk.**  Training never
     prunes a logged model's folder, so a retrain leaves the previous store beside
@@ -87,6 +92,10 @@ def build_index() -> int:
     Unresolvable folders are reported at ``warning`` and do not fail the command;
     a ticker with no model still does.
     """
+    universe = get_universe()
+    listed = set(universe.all_tickers())
+    members = universe.members_from(wib_today())
+
     models_dir = model_store.model_dir()
     folders = sorted(path.name for path in models_dir.iterdir() if path.is_dir())
     print(f"Scanning {len(folders)} model folder(s) under {models_dir}...")
@@ -117,10 +126,10 @@ def build_index() -> int:
                     f"run {run_id} records no ticker in its run name, tags or params"
                     if run_id else "its MLmodel records no run_id"
                 )
-            elif ticker not in TICKERS:
+            elif ticker not in listed:
                 reason = (
                     f"run {run_id} records ticker {ticker!r}, which is not in the "
-                    f"{len(TICKERS)}-ticker universe"
+                    f"{len(listed)}-ticker universe"
                 )
                 ticker = ""
             else:
@@ -138,12 +147,14 @@ def build_index() -> int:
         logger.warning("%s: %s — left unresolved", folder, reason)
 
     # The failure this command exists to report, counted against the thing the
-    # index has to serve: a ticker in the universe with no model to resolve.
-    missing = [ticker for ticker in TICKERS if ticker not in entries]
+    # index has to serve: a current or announced member with no model to resolve.
+    # An ex-member with no model is not a failure; the universe stops serving it.
+    missing = [ticker for ticker in members if ticker not in entries]
 
     print(
-        f"Resolved {len(entries)}/{len(TICKERS)} ticker(s) in the universe "
-        f"from {total} logged model folder(s)"
+        f"Resolved {len(members) - len(missing)}/{len(members)} ticker(s) in the "
+        f"universe from {total} logged model folder(s); the index maps "
+        f"{len(entries)} of {len(listed)} ever listed (ex-members included)"
     )
 
     # The shared writer, not a local json.dump: one file shape, and the guard
@@ -169,13 +180,13 @@ def build_index() -> int:
 
     if not missing:
         print(
-            f"\nEvery one of the {len(TICKERS)} ticker(s) in the universe resolves "
+            f"\nEvery one of the {len(members)} ticker(s) in the universe resolves "
             f"to a model; the index was written"
         )
         return 0
 
     print(
-        f"\n{len(missing)} of {len(TICKERS)} ticker(s) in the universe have no "
+        f"\n{len(missing)} of {len(members)} ticker(s) in the universe have no "
         f"model the index can name:"
     )
     for ticker in missing[:REPORT_LIMIT]:

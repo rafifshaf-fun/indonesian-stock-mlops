@@ -11,8 +11,11 @@ and *always will*.  Judging the rebuild by "every folder resolved" therefore mad
 every post-retrain rebuild exit 1 on a healthy store — and ``start.bat``'s weekly
 path treats a non-zero exit as a failed step, so the API container would never be
 recreated after the retrain that populated the index.  Failure is now counted
-against ``config.TICKERS``: an unmapped universe still exits 1 (today's state),
-while stale folders are reported at ``warning`` and do not fail the command.
+against the universe's members from today (``members_from(wib_today())``): an
+unmapped universe still exits 1 (today's state), while stale folders are reported
+at ``warning`` and do not fail the command.  The index itself maps every ticker
+ever listed that has a model, ex-members included — the universe decides what is
+served, not the index.
 
 **``scripts/link_models.py`` reads both entry shapes.**  F10 changed an entry
 from ``{"model_folder": ..., "match_score": ..., "n_features": ...}`` to the bare
@@ -31,8 +34,11 @@ import json
 import pathlib
 import sys
 import types
+from datetime import date
 
 import pytest
+
+from .test_universe import make_universe
 
 SCRIPTS_DIR = pathlib.Path(__file__).resolve().parent.parent / "scripts"
 
@@ -92,8 +98,19 @@ def _logged_model(root: pathlib.Path, folder: str, run_id: str) -> None:
     (artifacts / "MLmodel").write_text(f"run_id: {run_id}\n", encoding="utf-8")
 
 
+# The synthetic universe: A leaves after 2026-01-09, D joins on 2026-01-12, B and C
+# are members throughout and E is listed but has never been a member.  Pinned to
+# 2026-01-12, ``members_from`` is B, C, D and ``all_tickers`` is A..E.
+TODAY = date(2026, 1, 12)
+
+
 @pytest.fixture
-def rebuild(tmp_path, monkeypatch):
+def universe(tmp_path_factory):
+    return make_universe(tmp_path_factory.mktemp("universe"))
+
+
+@pytest.fixture
+def rebuild(tmp_path, monkeypatch, universe):
     """``build_model_index`` with its store and its tracking client redirected.
 
     ``model_store.model_dir`` is redirected too, so the writer it calls lands in
@@ -104,6 +121,8 @@ def rebuild(tmp_path, monkeypatch):
 
     module = _load_script("build_model_index")
     monkeypatch.setattr(model_store, "model_dir", lambda: tmp_path)
+    monkeypatch.setattr(module, "get_universe", lambda: universe)
+    monkeypatch.setattr(module, "wib_today", lambda: TODAY)
     # The script assigns the environment directly; pin the variable so teardown
     # restores whatever the suite had before.
     monkeypatch.setenv("MLFLOW_TRACKING_URI", "sqlite:///<redirected>")
@@ -140,7 +159,7 @@ def test_an_unmapped_universe_still_exits_one(rebuild, monkeypatch, tmp_path, ca
 
 
 def test_a_fully_mapped_universe_exits_zero_and_only_warns_about_stale_folders(
-        rebuild, monkeypatch, tmp_path, caplog):
+        rebuild, monkeypatch, tmp_path, caplog, universe):
     """After a retrain: every ticker resolves, the stale folders are just noise.
 
     This is the state the fix exists for.  A retrain adds 45 folders to a store
@@ -148,10 +167,9 @@ def test_a_fully_mapped_universe_exits_zero_and_only_warns_about_stale_folders(
     DB; those stale folders are reported per folder at ``warning``, and the
     command still exits 0, so ``start.bat`` reaches its container restart.
     """
-    import config
-
+    tickers = universe.all_tickers()
     known: dict[str, str] = {}
-    for i, ticker in enumerate(config.TICKERS):
+    for i, ticker in enumerate(tickers):
         _logged_model(tmp_path, f"m-{i:04d}", f"run-{i}")
         known[f"run-{i}"] = ticker
 
@@ -175,19 +193,19 @@ def test_a_fully_mapped_universe_exits_zero_and_only_warns_about_stale_folders(
     assert any("NOTA.JK" in message for message in warnings), warnings
 
     payload = json.loads((tmp_path / "model_index.json").read_text(encoding="utf-8"))
-    assert payload["mapped_tickers"] == len(config.TICKERS)
-    assert set(payload["ticker_to_model"]) == set(config.TICKERS)
-    assert payload["total_models"] == len(config.TICKERS) + 4
-    assert payload["indexed_models"] == len(config.TICKERS)
+    assert payload["mapped_tickers"] == len(tickers)
+    assert set(payload["ticker_to_model"]) == set(tickers)
+    assert payload["total_models"] == len(tickers) + 4
+    assert payload["indexed_models"] == len(tickers)
 
 
 def test_the_universe_count_is_printed_and_the_stale_folders_are_summarised(
-        rebuild, monkeypatch, tmp_path, capsys):
+        rebuild, monkeypatch, tmp_path, capsys, universe):
     """The output has to say which number failed, or the exit code is a mystery.
 
-    ``0/45`` and ``45 of 45`` are the universe; the folder count is context.
+    ``0/3`` and ``3 of 3`` are the current members; the folder count is context.
     """
-    import config
+    members = universe.members_from(TODAY)
 
     _logged_model(tmp_path, "m-a", "run-a")
     _install_client(monkeypatch, rebuild, {})
@@ -195,9 +213,56 @@ def test_the_universe_count_is_printed_and_the_stale_folders_are_summarised(
     assert rebuild.build_index() == 1
 
     out = capsys.readouterr().out
-    assert f"0/{len(config.TICKERS)} ticker(s) in the universe" in out, out
-    assert f"{len(config.TICKERS)} of {len(config.TICKERS)} ticker(s) in the universe" in out, out
+    assert f"0/{len(members)} ticker(s) in the universe" in out, out
+    assert f"{len(members)} of {len(members)} ticker(s) in the universe" in out, out
     assert "1 logged model folder(s)" in out, out
+
+
+def _map_tickers(tmp_path, monkeypatch, rebuild, tickers):
+    """One logged model per ticker, each resolving to its ticker."""
+    known = {}
+    for i, ticker in enumerate(tickers):
+        _logged_model(tmp_path, f"m-{i:04d}", f"run-{i}")
+        known[f"run-{i}"] = ticker
+    _install_client(monkeypatch, rebuild, known)
+
+
+def _index(tmp_path) -> dict[str, str]:
+    path = tmp_path / "model_index.json"
+    return json.loads(path.read_text(encoding="utf-8"))["ticker_to_model"]
+
+
+def test_an_ex_member_model_stays_in_the_index(rebuild, monkeypatch, tmp_path):
+    """A left the index on 2026-01-09 but its model is still mapped, and the exit is 0."""
+    _map_tickers(tmp_path, monkeypatch, rebuild, ["A.JK", "B.JK", "C.JK", "D.JK"])
+
+    assert rebuild.build_index() == 0
+
+    assert set(_index(tmp_path)) == {"A.JK", "B.JK", "C.JK", "D.JK"}
+
+
+def test_a_member_without_a_model_fails_the_rebuild(
+        rebuild, monkeypatch, tmp_path, capsys):
+    """D is a current member with no model: exit 1, and D is the one named."""
+    _map_tickers(tmp_path, monkeypatch, rebuild, ["A.JK", "B.JK", "C.JK"])
+
+    assert rebuild.build_index() == 1
+
+    out = capsys.readouterr().out
+    assert "1 of 3 ticker(s) in the universe have no model" in out, out
+    assert "  D.JK" in out, out
+    assert "A.JK" not in out.split("have no model", 1)[1], out
+
+
+def test_an_ex_member_without_a_model_does_not(rebuild, monkeypatch, tmp_path, capsys):
+    """A has no model but is not a current member: not counted, not reported, exit 0."""
+    _map_tickers(tmp_path, monkeypatch, rebuild, ["B.JK", "C.JK", "D.JK"])
+
+    assert rebuild.build_index() == 0
+
+    assert set(_index(tmp_path)) == {"B.JK", "C.JK", "D.JK"}
+    out = capsys.readouterr().out
+    assert "A.JK" not in out, out
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
