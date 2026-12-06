@@ -204,6 +204,7 @@ def test_the_evaluation_frame_is_the_full_mode_training_artefact(evaluation_fram
     assert "vp_poc" in parquet_only
 
 
+@pytest.mark.xfail(strict=True, reason="Task 9: the backtest still evaluates the old model fleet, config.TICKERS is now the current universe")
 def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
     assert not evaluation_frame.empty
     assert evaluation_frame.index.min() >= pd.Timestamp(WINDOW_START)

@@ -3,28 +3,22 @@ Central configuration for the Indonesian Stock MLOps Pipeline.
 Single source of truth for tickers, sectors, paths, and feature flags.
 """
 
-# ── LQ45 Tickers (as of February 2026) ────────────────────────────────────────
-TICKERS = [
-    "AADI.JK", "ADMR.JK", "ADRO.JK", "AKRA.JK", "AMMN.JK",
-    "AMRT.JK", "ANTM.JK", "ARTO.JK", "ASII.JK", "BBCA.JK",
-    "BBNI.JK", "BBRI.JK", "BBTN.JK", "BMRI.JK", "BREN.JK",
-    "BRIS.JK", "BRPT.JK", "CPIN.JK", "CTRA.JK", "EXCL.JK",
-    "GOTO.JK", "ICBP.JK", "INCO.JK", "INDF.JK", "INKP.JK",
-    "ISAT.JK", "ITMG.JK", "JPFA.JK", "JSMR.JK", "KLBF.JK",
-    "MAPA.JK", "MAPI.JK", "MBMA.JK", "MDKA.JK", "MEDC.JK",
-    "PGAS.JK", "PGEO.JK", "PTBA.JK", "SIDO.JK", "SMGR.JK",
-    "SMRA.JK", "TLKM.JK", "TOWR.JK", "UNTR.JK", "UNVR.JK",
-]
+# ── LQ45 universe (derived; data/universe/ is the source of truth) ────────────
+# Kept for compatibility only. New code should query universe.get_universe().
+from universe import get_universe
+
+_UNIVERSE = get_universe()
+
+TICKERS = _UNIVERSE.current_members()
 
 # ── Sector Groupings (for cross-stock features) ───────────────────────────────
+_SECTOR_BUCKETS = (
+    "banking", "energy_mining", "telco", "consumer",
+    "infra_construction", "conglomerate_auto", "tech_other",
+)
 SECTORS = {
-    "banking": ["BBCA.JK", "BBRI.JK", "BMRI.JK", "BBNI.JK", "BBTN.JK", "BRIS.JK", "ARTO.JK"],
-    "energy_mining": ["ADRO.JK", "ANTM.JK", "PTBA.JK", "ITMG.JK", "MEDC.JK", "PGEO.JK", "INCO.JK", "MDKA.JK", "MBMA.JK", "BREN.JK", "AADI.JK", "AKRA.JK", "ADMR.JK"],
-    "telco": ["TLKM.JK", "ISAT.JK", "EXCL.JK", "TOWR.JK"],
-    "consumer": ["UNVR.JK", "ICBP.JK", "INDF.JK", "JPFA.JK", "CPIN.JK", "KLBF.JK", "SIDO.JK", "AMRT.JK", "MAPI.JK", "MAPA.JK"],
-    "infra_construction": ["SMGR.JK", "CTRA.JK", "SMRA.JK", "JSMR.JK", "PGAS.JK"],
-    "conglomerate_auto": ["ASII.JK", "UNTR.JK", "INKP.JK", "BRPT.JK"],
-    "tech_other": ["GOTO.JK", "AMMN.JK"],
+    bucket: sorted(t for t in TICKERS if _UNIVERSE.sector_of(t) == bucket)
+    for bucket in _SECTOR_BUCKETS
 }
 
 # ── Market Index ───────────────────────────────────────────────────────────────
@@ -53,27 +47,7 @@ FRED_SERIES = {
 }
 
 # ── Google Trends Search Terms ─────────────────────────────────────────────────
-TICKER_SEARCH_TERMS = {
-    "BBCA.JK": "Bank BCA", "BBRI.JK": "Bank BRI", "BMRI.JK": "Bank Mandiri",
-    "BBNI.JK": "Bank BNI", "BBTN.JK": "Bank BTN", "TLKM.JK": "Telkom Indonesia",
-    "ASII.JK": "Astra International", "GOTO.JK": "GoTo Gojek", "BREN.JK": "Barito Renewables",
-    "ADRO.JK": "Adaro Energy", "ANTM.JK": "Aneka Tambang", "PTBA.JK": "Bukit Asam",
-    "INDF.JK": "Indofood", "ICBP.JK": "Indofood CBP", "KLBF.JK": "Kalbe Farma",
-    "UNVR.JK": "Unilever Indonesia", "UNTR.JK": "United Tractors",
-    "AMMN.JK": "Amman Mineral", "INKP.JK": "Indah Kiat Pulp", "ISAT.JK": "Indosat Ooredoo",
-    "EXCL.JK": "XL Axiata", "TOWR.JK": "Sarana Menara", "PGAS.JK": "Perusahaan Gas Negara",
-    "JSMR.JK": "Jasa Marga", "CPIN.JK": "Charoen Pokphand", "JPFA.JK": "JAPFA Comfeed",
-    "SMGR.JK": "Semen Indonesia", "CTRA.JK": "Ciputra Development",
-    "SMRA.JK": "Summarecon Agung", "BRIS.JK": "Bank Syariah Indonesia",
-    "ARTO.JK": "Bank Jago", "PGEO.JK": "Pertamina Geothermal",
-    "AADI.JK": "Adaro Andalan", "ADMR.JK": "Adaro Minerals", "AKRA.JK": "AKR Corporindo",
-    "AMRT.JK": "Sumber Alfaria Trijaya", "BRPT.JK": "Barito Pacific",
-    "MAPA.JK": "MAP Aktif Adiperkasa", "MAPI.JK": "Mitra Adiperkasa",
-    "MBMA.JK": "Merdeka Battery", "MDKA.JK": "Merdeka Copper",
-    "MEDC.JK": "Medco Energi", "PGEO.JK": "Pertamina Geothermal",
-    "INCO.JK": "Vale Indonesia", "ITMG.JK": "Indo Tambangraya Megah",
-    "SIDO.JK": "Sido Muncul",
-}
+TICKER_SEARCH_TERMS = {t: _UNIVERSE.name_of(t) for t in _UNIVERSE.all_tickers()}
 
 # ── Feature Flags (toggle feature categories on/off) ───────────────────────────
 FEATURE_FLAGS = {

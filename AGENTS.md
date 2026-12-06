@@ -27,9 +27,13 @@ Python 3.11, local venv at `venv/`.
 
 ## Layout
 
-- `src/config.py` — the single source of truth: `TICKERS` (45), `SECTORS` (7),
-  data paths, `FEATURE_FLAGS`, `TRAINING_CONFIG`, `CACHE_CONFIG`. Importing it
-  also installs the root logging config, so import it before logging.
+- `src/config.py` — data paths, `FEATURE_FLAGS`, `TRAINING_CONFIG`, `CACHE_CONFIG`.
+  `TICKERS`, `SECTORS` and `TICKER_SEARCH_TERMS` are derived from `data/universe/`
+  via `src/universe.py` (compatibility views of the current members; new code asks
+  the universe). Importing it also installs the root logging config, so import it
+  before logging.
+- `data/universe/` — three CSVs (securities, LQ45 membership history, index reviews),
+  tracked in git and validated on every load. `src/universe.py` is the only reader.
 - `src/features/` — feature package. `pipeline.py` is the only orchestrator
   (`build_feature_set`, `engineer_features_for_ticker`); the other modules are
   leaf feature families.
@@ -82,7 +86,6 @@ Python 3.11, local venv at `venv/`.
 - `drift_warning` and `drift_score` are on every response and are **not
   computed** — hardcoded `false`/`0.0`, with `_compute_psi` never called. They
   are kept for compatibility only; wiring PSI needs a reference distribution.
-- `TICKERS` and `SECTORS` must stay in sync — the universe is LQ45 and changes.
 - Commit style is prefixed: `feat:`, `fix:`, `refactor:`, `docs:`, `perf:`.
 
 ## Workflow notes
