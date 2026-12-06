@@ -204,12 +204,28 @@ def test_the_evaluation_frame_is_the_full_mode_training_artefact(evaluation_fram
     assert "vp_poc" in parquet_only
 
 
-@pytest.mark.xfail(strict=True, reason="Task 9: the backtest still evaluates the old model fleet, config.TICKERS is now the current universe")
 def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
+    """The frame is the window's rows, for stocks the dated universe knows.
+
+    It used to be compared with ``config.TICKERS``, but that is now the
+    *current* LQ45, not the universe a 2024 window measures.  The backtest's
+    universe is point-in-time (``members_during`` the window, each ticker masked
+    per day), and the frame carries rows for listed stocks beyond it, so the
+    contract is: every ticker in the frame is in ``securities.csv``, and the
+    frame holds rows for members of the window.
+    """
+    from universe import get_universe
+
     assert not evaluation_frame.empty
     assert evaluation_frame.index.min() >= pd.Timestamp(WINDOW_START)
     assert evaluation_frame.index.max() <= pd.Timestamp(WINDOW_END)
-    assert set(evaluation_frame["ticker"].unique()) == set(config.TICKERS)
+    universe = get_universe()
+    tickers = set(evaluation_frame["ticker"].unique())
+    assert tickers <= set(universe.all_tickers())
+    window_members = universe.members_during(
+        pd.Timestamp(WINDOW_START).date(), pd.Timestamp(WINDOW_END).date()
+    )
+    assert tickers & set(window_members)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

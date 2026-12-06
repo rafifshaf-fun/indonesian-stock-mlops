@@ -5,15 +5,16 @@ Simulates trading on historical data using trained models.
 Tracks P&L, Sharpe ratio, max drawdown, win rate, and more.
 
 Usage:
-    python src/backtest.py                         # All tickers, production fleet
-    python src/backtest.py --ticker BBCA.JK        # Single ticker
-    python src/backtest.py --ticker BBCA.JK --ticker BBRI.JK   # Two tickers
-    python src/backtest.py --threshold 0.65        # Min confidence to trade
-    python src/backtest.py --slippage-bps 10       # 10 bps slippage per side
+    python src/backtest.py --start 2024-01-01      # The window's LQ45 members, production fleet
+    python src/backtest.py --start 2024-01-01 --ticker BBCA.JK        # Single ticker
+    python src/backtest.py --start 2024-01-01 --ticker BBCA.JK --ticker BBRI.JK   # Two tickers
+    python src/backtest.py --start 2024-01-01 --threshold 0.65    # Min confidence to trade
+    python src/backtest.py --start 2024-01-01 --slippage-bps 10   # 10 bps slippage per side
     python src/backtest.py --start 2024-01-01 --end 2024-12-31   # Bounded window
     python src/backtest.py --model-root mlruns/holdout-2025-06-12/models \
         --start 2025-06-16 --end 2026-06-12        # Out-of-sample holdout fleet
-    python src/backtest.py --plot                   # Generate equity curve plots
+    python src/backtest.py --start 2024-01-01 --plot              # Equity curve plots
+    python src/backtest.py --allow-survivorship-bias              # Whole history, labelled
 
 The run reads ``data/processed/features.parquet`` — the full-mode artefact
 ``build_feature_set(mode="full")`` writes and the one the fleet was trained on —
@@ -30,6 +31,18 @@ row it predicts on is a row the model saw in training and the figure is
 points the run at a fleet trained by ``train.py --as-of <cutoff>``, and an
 evaluation window that starts after that cutoff is the out-of-sample
 measurement.  The store the run used is logged with every run.
+
+**The run is point-in-time over LQ45 membership** (``universe``).  By default
+it backtests every ticker that was a member at some point in the window, and
+each ticker — named or defaulted — is traded only on the days it was a member:
+a non-member day forces the signal flat, and a position still open on the last
+member day of a spell is sold at that day's close with the normal sell costs.
+A ticker with no member day in the window is skipped with its reason.  The
+headline average weights each ticker's return by its member days; the
+unweighted per-ticker mean, which ``docs/measurement-2026-10-13.md`` reports, is
+printed beside it.  A window that starts before the membership file's earliest
+verified date (or has no ``--start``) is refused unless
+``--allow-survivorship-bias`` is passed, and then every summary line says so.
 
 The run names the universe it measured.  The 100-row minimum is applied to the
 *evaluated* rows, so a narrow window can drop a ticker; every skip is reported
@@ -48,11 +61,12 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
+import logging
 import warnings
 from datetime import datetime
 
 from config import (
-    TICKERS, DATA_PROCESSED_PATH, MLFLOW_EXPERIMENT,
+    DATA_PROCESSED_PATH, MLFLOW_EXPERIMENT,
     MLFLOW_DB, TRAINING_CONFIG, get_logger,
 )
 from features.schema import FeatureSchemaError, align_to_schema
@@ -61,6 +75,7 @@ from model_store import (
     set_model_root,
 )
 from train import load_features, prepare_xy
+from universe import get_universe
 
 warnings.filterwarnings("ignore")
 logger = get_logger(__name__)
@@ -228,6 +243,47 @@ def load_eval_frame(start=None, end=None) -> pd.DataFrame:
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
+# POINT-IN-TIME LQ45 MEMBERSHIP
+# ═══════════════════════════════════════════════════════════════════════════════
+
+#: The skip reason for a ticker with no member day in the evaluation window.
+NOT_A_MEMBER_REASON = "not an LQ45 member at any point in the window"
+
+#: Prefixed to every summary line of a run whose window starts before the
+#: membership file's earliest verified date.
+SURVIVORSHIP_LABEL = "SURVIVORSHIP-BIASED: "
+
+
+def member_mask(ticker: str, dates: pd.DatetimeIndex) -> np.ndarray:
+    """``True`` for each date on which ``ticker`` was an LQ45 member.
+
+    Membership is :meth:`universe.Universe.is_member` on the row's date,
+    evaluated once per distinct date.
+    """
+    universe = get_universe()
+    answers = {day: universe.is_member(ticker, day.date()) for day in dates.unique()}
+    return np.array([answers[day] for day in dates], dtype=bool)
+
+
+def membership_coverage(universe) -> tuple:
+    """The date range the membership file covers: earliest verified to latest effective.
+
+    The universe exposes no "latest effective review date", so it is taken as
+    the latest spell start.  Every effective date that changes the membership
+    opens at least one spell (the index size is constant, so each exit is
+    paired with an entry on the same effective date); a trailing review that
+    changed nothing is not visible through the public API and is not counted.
+    """
+    starts = [
+        spell.start
+        for ticker in universe.all_tickers()
+        for spell in universe.membership(ticker)
+    ]
+    earliest = universe.earliest_verified()
+    return earliest, max(starts, default=earliest)
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
 # CORE: BACKTEST A SINGLE TICKER
 # ═══════════════════════════════════════════════════════════════════════════════
 
@@ -241,7 +297,16 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
     """Walk-forward backtest for a single ticker.
 
     Simulates trading through every row of the (already bounded) feature frame,
-    using the trained model to predict on each day and trade accordingly.
+    using the trained model to predict on each day and trade accordingly — but
+    only on the days the ticker was an LQ45 member
+    (:meth:`universe.Universe.is_member` on the row's date).  A non-member day
+    forces the signal flat without consulting the model.  On the last member
+    day of a spell (the next row is a non-member day) no new position is
+    opened and an open one is sold at that day's close with the normal sell
+    costs and slippage (``"SELL (membership exit)"`` when the model would have
+    held), so no position survives into a non-member day; a stock that rejoins
+    trades again in its later spell.  The row guard still counts the windowed
+    rows, not the member days.
 
     Args:
         ticker: Stock ticker
@@ -258,10 +323,12 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
             the run can tell a shrunken universe from a flat one (R3).
 
     Returns:
-        dict of backtest metrics, or ``None`` when the ticker cannot be
-        measured (no model, too few rows in the window, an unsatisfiable
-        feature contract, or no price) — in which case the reason is logged and,
-        when ``skip_reasons`` is given, recorded in it.
+        dict of backtest metrics (including ``member_days``, the member trading
+        days among the windowed rows), or ``None`` when the ticker cannot be
+        measured (no model, too few rows in the window, no member day in the
+        window, an unsatisfiable feature contract, or no price) — in which
+        case the reason is logged and, when ``skip_reasons`` is given,
+        recorded in it.
     """
     reasons = {} if skip_reasons is None else skip_reasons
 
@@ -299,6 +366,18 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
             f"only {len(ticker_df)} row(s) in the evaluation window "
             f"(minimum {TRAINING_CONFIG['min_rows']})"
         )
+
+    # ── Point-in-time membership ──────────────────────────────────────────
+    # A ticker is only traded on the days it was an LQ45 member.  The row guard
+    # above still counts the windowed feature rows, not the member days, so a
+    # short spell is traded and reported rather than dropped — dropping it
+    # would bring the survivorship bias back.  Only a ticker with no member day
+    # at all in the window is skipped.
+    member = member_mask(ticker, ticker_df.index)
+    member_days = int(member.sum())
+    if member_days == 0:
+        logger.warning("Skipping %s — %s", ticker, NOT_A_MEMBER_REASON)
+        return _skip(NOT_A_MEMBER_REASON)
 
     # ── The model's own contract, and nothing else ──────────────────────
     # Training computed pruning ONCE over the whole panel and persisted the
@@ -362,8 +441,22 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
     prices = ticker_df[close_col].values
 
     for i in range(n):
-        proba = model.predict_proba(X.iloc[[i]])[:, 1][0]
-        predicted_signal = 1 if proba >= confidence_threshold else 0
+        sell_type = "SELL"
+        if member[i]:
+            proba = model.predict_proba(X.iloc[[i]])[:, 1][0]
+            predicted_signal = 1 if proba >= confidence_threshold else 0
+            if i + 1 < n and not member[i + 1]:
+                # The last member day of a spell: no new entry, and an open
+                # position is sold at this day's close with the normal sell
+                # costs, so it never survives into a non-member day.
+                if predicted_signal == 1:
+                    sell_type = "SELL (membership exit)"
+                predicted_signal = 0
+        else:
+            # Not a member on this day: the signal is forced flat and the
+            # model is not consulted.
+            proba = float("nan")
+            predicted_signal = 0
         price = prices[i]
 
         if np.isnan(price) or price <= 0:
@@ -403,7 +496,7 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
             in_position = False
             trades_taken.append({
                 "date": str(ticker_df.index[i].date()),
-                "type": "SELL",
+                "type": sell_type,
                 "price": price,
                 "shares": current_shares,
                 "cost": cost,
@@ -536,6 +629,9 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
             round(buy_hold_return * 100, 2) if np.isfinite(buy_hold_return) else np.nan
         ),
         "beats_buy_hold": beats_buy_hold,
+        # Member trading days among the ticker's windowed rows: the weight this
+        # ticker carries in the run's headline average.
+        "member_days": member_days,
     }
 
     logger.info(
@@ -554,11 +650,22 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
 def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CONFIDENCE_THRESHOLD,
                  trade_size: float = DEFAULT_TRADE_SIZE, slippage_bps: int = 0,
                  plot: bool = False, start=None, end=None,
-                 model_root=None) -> pd.DataFrame:
+                 model_root=None,
+                 allow_survivorship_bias: bool = False) -> pd.DataFrame:
     """Run backtest on multiple tickers and log results to MLflow.
 
+    The run is point-in-time over LQ45 membership: each ticker is traded only
+    on the days it was a member (see :func:`backtest_ticker`), whether the
+    tickers were named or defaulted.  The headline average weights each
+    ticker's total return by its member days; the unweighted per-ticker mean —
+    the figure ``docs/measurement-2026-10-13.md`` reports — is printed beside it
+    and stays the ``avg_return`` MLflow key.
+
     Args:
-        tickers: List of tickers (default: all TICKERS)
+        tickers: List of tickers.  ``None`` (the default) means every ticker
+            that was an LQ45 member at some point in the window
+            (``members_during(start, end)``; a missing ``end`` is the frame's
+            last date, a missing ``start`` its first).
         confidence_threshold: Minimum confidence to trade
         trade_size: Fraction of capital per trade
         slippage_bps: Slippage in basis points, charged per side
@@ -573,19 +680,47 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
             rather than with a shell variable, and clears the per-process model
             cache so a second run in one process cannot keep the first fleet's
             models.
+        allow_survivorship_bias: Run a window that starts before the
+            membership file's earliest verified date (or has no ``start``).
+            Membership before that date is unknown, so the run is labelled:
+            every summary line is prefixed ``SURVIVORSHIP-BIASED:``.
 
     Returns:
         DataFrame of backtest results per ticker, with the run's provenance in
-        ``.attrs`` (``model_store``, ``eval_window``, ``skipped``).  Empty when
-        no ticker could be backtested; the summary names every skipped ticker
-        and why, so an empty result is never mistaken for a flat one.
+        ``.attrs`` (``model_store``, ``eval_window``, ``skipped``,
+        ``weighted_avg_return``, ``unweighted_avg_return``,
+        ``survivorship_biased``, ``membership_coverage``).  Empty when no ticker
+        could be backtested; the summary names every skipped ticker and why, so
+        an empty result is never mistaken for a flat one.
 
     Raises:
         ValueError: the requested window contains no rows (see
-            :func:`filter_eval_window`).
+            :func:`filter_eval_window`), or it starts before the membership
+            file's earliest verified date without ``allow_survivorship_bias``.
     """
-    if tickers is None:
-        tickers = TICKERS
+    # ── The window must lie inside the membership file's verified history ──
+    # Checked before anything is loaded: a refused window has no side effects.
+    universe = get_universe()
+    earliest = universe.earliest_verified()
+    start_at = _window_bound(start, "start")
+    end_at = _window_bound(end, "end")
+    biased = start_at is None or start_at.date() < earliest
+    if biased and not allow_survivorship_bias:
+        given = "no start date" if start_at is None else f"start {start_at.date()}"
+        raise ValueError(
+            f"the evaluation window must start on or after {earliest}, the "
+            f"earliest date the LQ45 membership file verifies ({given} was "
+            f"given): before it, who was in the index is unknown and the result "
+            f"would be survivorship-biased — pass --allow-survivorship-bias to "
+            f"run it anyway, labelled as such"
+        )
+    coverage = membership_coverage(universe)
+    label = SURVIVORSHIP_LABEL if biased else ""
+
+    def _say(level: int, message: str, *args) -> None:
+        """Log one summary line, labelled when the run is survivorship-biased."""
+        leading = message[: len(message) - len(message.lstrip("\n"))]
+        logger.log(level, leading + label + message.lstrip("\n"), *args)
 
     if model_root is not None:
         set_model_root(model_root)
@@ -603,6 +738,15 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
     )
 
     df = load_eval_frame(start=start, end=end)
+
+    if tickers is None:
+        window_start = (start_at if start_at is not None else df.index.min()).date()
+        window_end = (end_at if end_at is not None else df.index.max()).date()
+        tickers = universe.members_during(window_start, window_end)
+        logger.info(
+            "Universe: %d ticker(s) were LQ45 members at some point in %s..%s",
+            len(tickers), window_start, window_end,
+        )
 
     mlflow.set_experiment(BACKTEST_EXPERIMENT)
     all_results = []
@@ -639,6 +783,8 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
                 # ... and so is the fleet.  The production store means the
                 # figure is in-sample; a holdout root means it is not.
                 "model_store": str(store),
+                # A window before the membership file's verified history.
+                "survivorship_biased": str(biased),
             })
             to_log = {
                 "total_return": metrics["total_return"],
@@ -649,6 +795,7 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
                 "avg_win": metrics["avg_win"],
                 "avg_loss": metrics["avg_loss"],
                 "total_costs": metrics["total_costs"],
+                "member_days": metrics["member_days"],
             }
             # A ticker whose prices were all unusable has no benchmark; MLflow
             # metrics cannot carry a NaN, and a fabricated 0.0 would read as a
@@ -686,45 +833,76 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
         "history" if end is None else str(end),
     )
     results_df.attrs["skipped"] = skipped
+    # The headline weights each ticker by its member days in the window; the
+    # unweighted per-ticker mean is kept beside it, comparable with
+    # docs/measurement-2026-10-13.md.
+    total_member_days = int(results_df["member_days"].sum()) if len(results_df) else 0
+    weighted_return = (
+        float(np.average(results_df["total_return"], weights=results_df["member_days"]))
+        if total_member_days > 0 else float("nan")
+    )
+    unweighted_return = (
+        float(results_df["total_return"].mean()) if len(results_df) else float("nan")
+    )
+    results_df.attrs["weighted_avg_return"] = weighted_return
+    results_df.attrs["unweighted_avg_return"] = unweighted_return
+    results_df.attrs["survivorship_biased"] = biased
+    results_df.attrs["membership_coverage"] = (str(coverage[0]), str(coverage[1]))
 
     if len(results_df) > 0:
-        logger.info("\n" + "=" * 70)
-        logger.info("BACKTEST SUMMARY")
-        logger.info("=" * 70)
-        logger.info("Model store: %s", store)
+        _say(logging.INFO, "\n" + "=" * 70)
+        _say(logging.INFO, "BACKTEST SUMMARY")
+        _say(logging.INFO, "=" * 70)
+        _say(logging.INFO, "Model store: %s", store)
+        _say(
+            logging.INFO,
+            "Membership coverage: the LQ45 membership file covers %s to %s "
+            "(earliest verified to latest effective date)",
+            coverage[0], coverage[1],
+        )
         # A run and a skip are different answers, and "0 of 45 ran" used to look
         # exactly like "45 ran and the strategy did nothing".  The counts are
         # logged before any average so the number below is read against them.
-        logger.info("Tickers run: %d/%d (%d skipped)", len(results_df), len(tickers), len(skipped))
-        logger.info(
+        _say(logging.INFO, "Tickers run: %d/%d (%d skipped)", len(results_df), len(tickers), len(skipped))
+        _say(
+            logging.INFO,
             "Measured universe: %d of %d requested ticker(s) — every aggregate "
             "below is over the tickers that ran, not the whole request",
             len(results_df), len(tickers),
         )
         if skipped:
-            logger.warning(
+            _say(
+                logging.WARNING,
                 "Evaluation universe shrank: %d of %d requested ticker(s) could "
                 "not be measured — the aggregate below is over %d, not %d",
                 len(skipped), len(tickers), len(results_df), len(tickers),
             )
             for ticker, reason in skipped.items():
-                logger.warning("  skipped %s — %s", ticker, reason)
-        logger.info("Avg Return: %.2f%% | Avg Sharpe: %.2f | Avg MaxDD: %.2f%% | Avg Win Rate: %.1f%%",
-                    results_df["total_return_pct"].mean(),
-                    results_df["sharpe_ratio"].mean(),
-                    results_df["max_drawdown_pct"].mean(),
-                    results_df["win_rate"].mean() * 100)
+                _say(logging.WARNING, "  skipped %s — %s", ticker, reason)
+        _say(
+            logging.INFO,
+            "Headline return: %.2f%% (member-day-weighted mean of per-ticker "
+            "total return, over %d member day(s)) | unweighted per-ticker "
+            "mean: %.2f%%",
+            weighted_return * 100, total_member_days, unweighted_return * 100,
+        )
+        _say(logging.INFO, "Avg Return: %.2f%% | Avg Sharpe: %.2f | Avg MaxDD: %.2f%% | Avg Win Rate: %.1f%%",
+             results_df["total_return_pct"].mean(),
+             results_df["sharpe_ratio"].mean(),
+             results_df["max_drawdown_pct"].mean(),
+             results_df["win_rate"].mean() * 100)
         # R4: the old line counted ``(total_return > 0).sum()`` — profitable
         # tickers, not a benchmark.  This compares each ticker's return to the
         # close-to-close price change of the same window (100% invested, before
         # costs), which is what the label says.
-        logger.info(
+        _say(
+            logging.INFO,
             "Tickers beating buy-hold: %d/%d (strategy total return vs "
             "close-to-close buy-and-hold over the same window, 100%% invested, "
             "before costs)",
             int(results_df["beats_buy_hold"].sum()), len(results_df),
         )
-        logger.info("=" * 70)
+        _say(logging.INFO, "=" * 70)
 
         # Log summary to MLflow
         with mlflow.start_run(run_name="summary"):
@@ -739,6 +917,9 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
                 "n_measured": len(results_df),
                 "n_requested": len(tickers),
                 "n_skipped": len(skipped),
+                # New beside avg_return, which keeps its unweighted meaning.
+                "weighted_avg_return": weighted_return,
+                "total_member_days": total_member_days,
             }
             average_benchmark = results_df["buy_hold_return_pct"].mean()
             if np.isfinite(average_benchmark):
@@ -748,13 +929,14 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
     else:
         # 0 of 45 run is not a flat strategy: it is no measurement at all, and
         # it must not leave the process looking successful.
-        logger.warning(
+        _say(
+            logging.WARNING,
             "No ticker produced a backtest: 0 of %d ran (%d skipped) — no trade "
             "was simulated, so there is no return to report",
             len(tickers), len(skipped),
         )
         for ticker, reason in skipped.items():
-            logger.warning("  skipped %s — %s", ticker, reason)
+            _say(logging.WARNING, "  skipped %s — %s", ticker, reason)
 
     return results_df
 
@@ -768,7 +950,9 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Walk-Forward Backtesting Engine")
     parser.add_argument("--ticker", type=str, action="append", default=None,
-                        help="Ticker to test; repeat the flag for several (default: all tickers)")
+                        help="Ticker to test; repeat the flag for several (default: every "
+                             "ticker that was an LQ45 member at some point in the window). "
+                             "Named tickers are still traded only on their member days")
     parser.add_argument("--threshold", type=float, default=DEFAULT_CONFIDENCE_THRESHOLD,
                         help=f"Min confidence to trade (default: {DEFAULT_CONFIDENCE_THRESHOLD})")
     parser.add_argument("--trade-size", type=float, default=DEFAULT_TRADE_SIZE,
@@ -776,7 +960,9 @@ if __name__ == "__main__":
     parser.add_argument("--slippage-bps", type=int, default=0,
                         help="Slippage in basis points, charged per side (default: 0)")
     parser.add_argument("--start", metavar="YYYY-MM-DD", default=None,
-                        help="First date to evaluate, inclusive (default: start of the feature history)")
+                        help="First date to evaluate, inclusive. Required unless "
+                             "--allow-survivorship-bias: it must not precede the LQ45 "
+                             "membership file's earliest verified date")
     parser.add_argument("--end", metavar="YYYY-MM-DD", default=None,
                         help="Last date to evaluate, inclusive (default: end of the feature history)")
     parser.add_argument("--model-root", metavar="DIR", default=None,
@@ -784,13 +970,19 @@ if __name__ == "__main__":
                              "production fleet — an in-sample run). Point it at a "
                              "fleet trained with train.py --as-of and start the "
                              "window after that cutoff for an out-of-sample run")
+    parser.add_argument("--allow-survivorship-bias", action="store_true",
+                        help="Run a window that starts before the membership file's "
+                             "earliest verified date (or has no --start); every summary "
+                             "line is then prefixed SURVIVORSHIP-BIASED:")
     parser.add_argument("--plot", action="store_true", help="Generate equity curve plots")
     args = parser.parse_args()
 
-    tickers = args.ticker or TICKERS
-    logger.info("Running backtest on %d tickers (threshold=%.2f, trade_size=%.2f, slippage=%d bps, "
+    # None means every ticker that was an LQ45 member at some point in the window.
+    tickers = args.ticker or None
+    logger.info("Running backtest on %s (threshold=%.2f, trade_size=%.2f, slippage=%d bps, "
                 "window=%s..%s, model_root=%s)...",
-                len(tickers), args.threshold, args.trade_size, args.slippage_bps,
+                f"{len(tickers)} ticker(s)" if tickers else "the window's LQ45 members",
+                args.threshold, args.trade_size, args.slippage_bps,
                 args.start or "history", args.end or "history",
                 args.model_root or "default (production)")
 
@@ -804,9 +996,11 @@ if __name__ == "__main__":
             start=args.start,
             end=args.end,
             model_root=args.model_root,
+            allow_survivorship_bias=args.allow_survivorship_bias,
         )
     except ValueError as e:
-        # A window with no rows is a refused request, not a failed run: say so
+        # A window with no rows, or one before the membership file's verified
+        # history, is a refused request, not a failed run: say so
         # and exit non-zero, with no traceback and no summary of zero trades.
         parser.error(str(e))
 
