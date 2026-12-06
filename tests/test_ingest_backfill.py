@@ -11,23 +11,24 @@ from universe import get_universe
 FIELDS = ["Open", "High", "Low", "Close", "Volume"]
 
 
-def _frame(tickers, dates):
+def _frame(tickers, dates, value=100.0):
     idx = pd.DatetimeIndex(dates, name="Date")
     cols = pd.MultiIndex.from_product([tickers, FIELDS], names=["Ticker", "Price"])
-    return pd.DataFrame(100.0, index=idx, columns=cols)
+    return pd.DataFrame(value, index=idx, columns=cols)
 
 
 class FakeDownload:
     """Stands in for yf.download; records each call and serves a group_by='ticker' frame."""
 
-    def __init__(self, serve):
+    def __init__(self, serve, values=None):
         self.serve = serve  # ticker -> DatetimeIndex (empty = nothing returned)
+        self.values = values or {}  # ticker -> value served (default 100.0)
         self.calls = []
 
     def __call__(self, tickers, start=None, end=None, **kwargs):
         tickers = [tickers] if isinstance(tickers, str) else list(tickers)
         self.calls.append({"tickers": tickers, "start": start})
-        parts = [_frame([t], self.serve[t]) for t in tickers if len(self.serve.get(t, [])) > 0]
+        parts = [_frame([t], self.serve[t], self.values.get(t, 100.0)) for t in tickers if len(self.serve.get(t, [])) > 0]
         if not parts:
             return pd.DataFrame()
         return pd.concat(parts, axis=1)
@@ -132,3 +133,42 @@ def test_ingest_source_is_ascii_only():
     src = pathlib.Path(ingest.__file__).read_text(encoding="utf-8")
     bad = sorted({ch for ch in src if ord(ch) > 127})
     assert not bad, f"non-ASCII characters in src/ingest.py: {bad}"
+
+
+def test_new_values_win_on_overlap_and_a_nan_never_overwrites(monkeypatch, csv_path):
+    # old AAAA.JK is 100.0 on 2026-11-16..20; the download re-serves 11-19..24 at 200.0,
+    # with the 11-20 High cell NaN.
+    fake = FakeDownload({"AAAA.JK": pd.bdate_range("2026-11-19", "2026-11-24")},
+                        values={"AAAA.JK": 200.0})
+    base = fake.__call__
+
+    def nan_on_overlap(tickers, **kw):
+        df = base(tickers, **kw)
+        df.loc[pd.Timestamp("2026-11-20"), ("AAAA.JK", "High")] = float("nan")
+        return df
+
+    monkeypatch.setattr(ingest.yf, "download", nan_on_overlap)
+
+    ingest.fetch_and_update(["AAAA.JK"], csv_path)
+
+    close = _read(csv_path)["AAAA.JK"]["High"]
+    assert close[pd.Timestamp("2026-11-18")] == 100.0   # untouched old row
+    assert close[pd.Timestamp("2026-11-19")] == 200.0   # overlap: new wins
+    assert close[pd.Timestamp("2026-11-20")] == 100.0   # NaN keeps the old value
+    assert close[pd.Timestamp("2026-11-24")] == 200.0   # extension
+    assert _read(csv_path)["AAAA.JK"]["Close"][pd.Timestamp("2026-11-20")] == 200.0
+
+
+def test_the_saved_header_keeps_its_level_names(monkeypatch, csv_path):
+    fake = FakeDownload({
+        "AAAA.JK": pd.bdate_range("2026-11-20", "2026-11-24"),
+        "BBBB.JK": pd.bdate_range("2020-01-02", "2020-02-28"),
+    })
+    monkeypatch.setattr(ingest.yf, "download", fake)
+
+    ingest.fetch_and_update(["AAAA.JK", "BBBB.JK"], csv_path)
+
+    lines = pathlib.Path(csv_path).read_text().splitlines()
+    assert lines[0].startswith("Ticker,AAAA.JK")
+    assert lines[1].startswith("Price,Open")
+    assert list(_read(csv_path).columns.names) == ["Ticker", "Price"]

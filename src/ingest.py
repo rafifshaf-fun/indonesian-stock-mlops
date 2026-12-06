@@ -146,7 +146,8 @@ def fetch_and_update(tickers: list, path: str):
     df_combined = df_combined[~df_combined.index.duplicated(keep='last')].sort_index()
     if df_old is not None:
         cols = list(df_old.columns) + [c for c in df_combined.columns if c not in df_old.columns]
-        df_combined = df_combined.reindex(columns=pd.MultiIndex.from_tuples(cols))
+        df_combined = df_combined.reindex(
+            columns=pd.MultiIndex.from_tuples(cols, names=df_old.columns.names))
         print(f"[INFO] Incremental update: added {len(df_combined) - len(df_old)} new days, "
               f"{len(absent)} tickers considered for backfill.")
     else:
