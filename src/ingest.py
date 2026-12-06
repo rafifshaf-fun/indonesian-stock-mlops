@@ -7,9 +7,11 @@ import numpy as np
 from datetime import datetime, timedelta
 import warnings
 from config import (
-    TICKERS, IHSG_TICKER, DATA_RAW_PATH, START_DATE,
+    IHSG_TICKER, DATA_RAW_PATH, START_DATE,
     FEATURE_FLAGS, CACHE_CONFIG, get_logger,
 )
+
+from universe import get_universe
 
 warnings.filterwarnings("ignore")
 logger = get_logger(__name__)
@@ -31,7 +33,7 @@ def get_last_date(path: str) -> str:
         last_date = df.index[-1]
         return last_date.strftime("%Y-%m-%d")
     except Exception as e:
-        print(f"⚠️ Could not read existing data ({e}). Defaulting to full history.")
+        print(f"[WARN] Could not read existing data ({e}). Defaulting to full history.")
         return GLOBAL_START_DATE
 
 def validate_data(df: pd.DataFrame) -> pd.DataFrame:
@@ -46,13 +48,13 @@ def validate_data(df: pd.DataFrame) -> pd.DataFrame:
         try:
             ticker_df = df[ticker].copy()
             
-            # Check 1: Zero Volume — fill from prior day (weekend/holiday/API gap)
+            # Check 1: Zero Volume - fill from prior day (weekend/holiday/API gap)
             if 'Volume' in ticker_df.columns:
                 zero_vol = ticker_df[ticker_df['Volume'] == 0]
                 if not zero_vol.empty:
                     vol_fixed = ticker_df['Volume'].replace(0, np.nan).ffill().fillna(0)
                     df.loc[:, (ticker, 'Volume')] = vol_fixed.values
-                    print(f" ⚠️  Warning: {ticker} had {len(zero_vol)} zero-volume days — filled from prior day.")
+                    print(f" [WARN] {ticker} had {len(zero_vol)} zero-volume days - filled from prior day.")
             
             # Check 2: Unrealistic Price Drops (Usually an unadjusted stock split)
             if 'Close' in ticker_df.columns:
@@ -60,51 +62,99 @@ def validate_data(df: pd.DataFrame) -> pd.DataFrame:
                 extreme_drops = returns[returns < -0.50]  # Drops > 50% in one day
                 if not extreme_drops.empty:
                     bad_dates = extreme_drops.index.strftime('%Y-%m-%d').tolist()
-                    print(f" 🚨 CRITICAL: {ticker} dropped >50% on {bad_dates}. Likely an unadjusted stock split!")
+                    print(f" [CRITICAL] {ticker} dropped >50% on {bad_dates}. Likely an unadjusted stock split!")
                     
         except KeyError:
             continue
             
     return df
 
+def _download(tickers: list, start: str, end: str) -> pd.DataFrame:
+    """One yfinance download shaped (ticker, field); validated; empty frame if nothing came back."""
+    df = yf.download(
+        tickers,
+        start=start,
+        end=end,
+        group_by="ticker",
+        auto_adjust=True,
+        progress=False,
+    )
+    if df.empty:
+        return df
+    if not isinstance(df.columns, pd.MultiIndex) and len(tickers) == 1:
+        df.columns = pd.MultiIndex.from_product([[tickers[0]], df.columns])
+    return validate_data(df)
+
+
+def _read_existing(path: str):
+    """The existing CSV, or None when it is absent, unreadable or empty."""
+    if not os.path.exists(path):
+        return None
+    try:
+        df = pd.read_csv(path, header=[0, 1], index_col=0, parse_dates=True)
+    except Exception as e:
+        print(f"[WARN] Could not read existing data ({e}). Defaulting to full history.")
+        return None
+    return None if df.empty else df
+
+
 def fetch_and_update(tickers: list, path: str):
     # yfinance 'end' date is exclusive, so we add 1 day to ensure we get today's data
     end_date = (datetime.today() + timedelta(days=1)).strftime("%Y-%m-%d")
-    start_date = get_last_date(path)
-    
-    print(f"Fetching data from {start_date} to {end_date}...")
-        
-    df_new = yf.download(
-        tickers, 
-        start=start_date, 
-        end=end_date, 
-        group_by="ticker", 
-        auto_adjust=True, 
-        progress=False
-    )
-    
-    if df_new.empty:
-        print(" ℹ️ No new data found on Yahoo Finance.")
+    df_old = _read_existing(path)
+
+    if df_old is None:
+        present, absent = [], list(tickers)
+    else:
+        known = set(df_old.columns.get_level_values(0))
+        present = [t for t in tickers if t in known]
+        absent = [t for t in tickers if t not in known]
+
+    frames = []
+    if present:
+        start_date = get_last_date(path)
+        print(f"Fetching {len(present)} tickers from {start_date} to {end_date}...")
+        df_inc = _download(present, start_date, end_date)
+        if df_inc.empty:
+            print("[INFO] No new data found on Yahoo Finance.")
+        else:
+            frames.append(df_inc)
+
+    if absent:
+        print(f"Backfilling {len(absent)} tickers from {GLOBAL_START_DATE} to {end_date}...")
+        df_back = _download(absent, GLOBAL_START_DATE, end_date)
+        returned = set()
+        if not df_back.empty:
+            has_data = df_back.notna().any()
+            returned = {t for t in df_back.columns.get_level_values(0).unique()
+                        if has_data[t].any()}
+            df_back = df_back.loc[:, df_back.columns.get_level_values(0).isin(returned)]
+        for t in absent:
+            if t not in returned:
+                logger.warning("No data returned for new ticker %s; it is not added to %s", t, path)
+        if returned:
+            frames.append(df_back)
+
+    if not frames:
         return
 
-    print("Validating downloaded data...")
-    df_new = validate_data(df_new)
-    
-    # Merge with existing data
-    if os.path.exists(path) and start_date != GLOBAL_START_DATE:
-        df_old = pd.read_csv(path, header=[0, 1], index_col=0, parse_dates=True)
-        # Combine old and new, keeping the newest rows in case of overlapping dates
-        df_combined = pd.concat([df_old, df_new])
-        df_combined = df_combined[~df_combined.index.duplicated(keep='last')]
-        df_combined.sort_index(inplace=True)
-        print(f" 🔄 Incremental update: Added {len(df_combined) - len(df_old)} new days.")
+    # Existing rows stay; fresh values win where present (keep-last semantics for overlapping
+    # dates) but a NaN never overwrites a value already in the file.
+    df_combined = df_old
+    for frame in frames:
+        df_combined = frame if df_combined is None else frame.combine_first(df_combined)
+    df_combined = df_combined[~df_combined.index.duplicated(keep='last')].sort_index()
+    if df_old is not None:
+        cols = list(df_old.columns) + [c for c in df_combined.columns if c not in df_old.columns]
+        df_combined = df_combined.reindex(columns=pd.MultiIndex.from_tuples(cols))
+        print(f"[INFO] Incremental update: added {len(df_combined) - len(df_old)} new days, "
+              f"{len(absent)} tickers considered for backfill.")
     else:
-        df_combined = df_new
-        print(f" ⬇️ Full download: {len(df_combined)} days.")
-        
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+        print(f"[INFO] Full download: {len(df_combined)} days.")
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     df_combined.to_csv(path)
-    print(f" ✅ Saved {len(df_combined)} total rows to {path}")
+    print(f"[OK] Saved {len(df_combined)} total rows to {path}")
 
 def fetch_ihsg_index():
     """Fetch IHSG (^JKSE) index data for market context features."""
@@ -193,10 +243,17 @@ def download_intraday_data(ticker: str, interval: str = "5m", period: str = "5d"
         logger.warning("Intraday download failed for %s: %s", ticker, e)
         return pd.DataFrame()
 
-if __name__ == "__main__":
-    print(f"Checking {len(TICKERS)} LQ45 tickers...")
-    fetch_and_update(TICKERS, DATA_PATH)
+def main():
+    # Every stock ever recorded as a member: ex-members keep their price history current so a
+    # rejoining stock has no gap and backtests have data.
+    tickers = get_universe().all_tickers()
+    print(f"Checking {len(tickers)} LQ45 tickers (current and former members)...")
+    fetch_and_update(tickers, DATA_PATH)
 
     if FEATURE_FLAGS.get("market_context", True):
         print(f"Fetching IHSG index ({IHSG_TICKER})...")
         fetch_ihsg_index()
+
+
+if __name__ == "__main__":
+    main()

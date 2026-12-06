@@ -129,8 +129,6 @@ Python 3.11, local venv at `venv/`.
   real: `ob_nearest_bearish_distance` is NaN at serving when the request window holds no bearish
   order block (the deferred `src/features/ict.py` fix). After an ingest, re-measure the table
   above the map and replace the map; do not widen it.
-- `src/ingest.py` prints emoji, so on Windows it crashes with `UnicodeEncodeError` before saving
-  when its output is piped or redirected. Set `PYTHONUTF8=1` for scripted runs.
 - Rebuilding the index is mandatory after every retrain, and the API loads it
   once at startup — restart the container (`--force-recreate api`) to pick it up.
 - Training all 45 tickers takes ~15-20 min with `--parallel`. `--tune` covers only
