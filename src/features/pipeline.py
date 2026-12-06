@@ -38,6 +38,7 @@ from .enhanced_mas import compute_enhanced_mas
 from .ict import compute_ict_features
 from .volume_profile import compute_volume_profile_features
 from .market import load_ihsg_data, compute_market_context, compute_cross_stock_features
+from universe import get_universe
 
 
 class _NotSupplied:
@@ -398,9 +399,12 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
     Args:
         raw_path: Path to raw OHLCV CSV
         output_path: Path for output Parquet/CSV
-        tickers: List of ticker symbols
+        tickers: Ticker symbols to build rows for — normally
+            ``get_universe().all_tickers()``, so ex-members and new entrants
+            get rows too.
         mode: 'full', 'incremental', or 'ci'
     """
+    universe = get_universe()
     df = load_data(raw_path)
     start = str(df.index.min().date())
     end = str(df.index.max().date())
@@ -422,10 +426,14 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
         logger.info("Loading IHSG data...")
         ihsg = load_ihsg_data()
 
-    # ── Pre-extract per-ticker Close data for cross-stock features ───────────
+    # ── Pre-extract per-ticker OHLCV for cross-stock features ────────────────
+    # Every listed ticker, not only the ones being built: cross-stock features
+    # compare a row with the members on its date, which may include stocks
+    # outside ``tickers``.  Serving's load_universe_context loads the same set,
+    # so the two paths see identical inputs whatever ``tickers`` is.
     all_ticker_data = {}
     if FEATURE_FLAGS.get("market_context", True):
-        for t in tickers:
+        for t in dict.fromkeys([*universe.all_tickers(), *tickers]):
             try:
                 t_df = df[t].copy()
                 all_ticker_data[t] = dropna(t_df)
@@ -461,7 +469,7 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
             # Cross-stock features (computed after per-ticker processing)
             if FEATURE_FLAGS.get("market_context", True) and all_ticker_data:
                 featured = compute_cross_stock_features(
-                    featured, ticker, all_ticker_data, tickers
+                    featured, ticker, all_ticker_data, universe
                 )
 
             all_features.append(featured)

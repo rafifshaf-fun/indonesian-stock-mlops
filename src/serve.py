@@ -40,6 +40,7 @@ from features.pipeline import build_features
 # model store is laid out or how a model's columns are discovered.
 from features.schema import FeatureSchemaError, align_to_schema
 from model_store import ModelNotFound, load_model_for, load_model_index
+from universe import get_universe
 
 logger = get_logger(__name__)
 
@@ -687,7 +688,10 @@ def load_universe_context():
     Returns:
         ``(raw_ohlcv, ihsg, all_ticker_data)``: the multi-ticker OHLCV frame in
         yfinance ``group_by="ticker"`` layout, the IHSG index frame, and
-        ``{ticker: dropna(raw_ohlcv[ticker])}`` for every configured ticker.
+        ``{ticker: dropna(raw_ohlcv[ticker])}`` for every listed ticker
+        (``get_universe().all_tickers()``) the file carries — ex-members and
+        announced entrants included, because the cross-stock features compare
+        a row with whoever was a member on its date.
 
     Any source that cannot be read degrades to an empty frame/dict with a
     ``warning``, so a missing file yields absent/NaN context columns instead of
@@ -713,7 +717,7 @@ def load_universe_context():
     # Same per-ticker extraction build_feature_set does, so the cross-stock
     # features are computed from identical inputs on both paths.
     all_ticker_data = {}
-    for ticker in TICKERS:
+    for ticker in get_universe().all_tickers():
         try:
             all_ticker_data[ticker] = dropna(raw_ohlcv[ticker].copy())
         except KeyError:
@@ -868,12 +872,14 @@ def build_inference_features(df: pd.DataFrame, ticker: str,
         # and measured on the real universe in task-1.3-report.md.  Without the
         # window the first request per ticker stalls the event loop for ~30 s,
         # because this function is called synchronously from the async handler.
+        # Membership is point-in-time (members on each row's date), the same
+        # universe the training path passes.
         cutoff = featured.index[-CROSS_STOCK_WINDOW_ROWS:][0]
         featured = compute_cross_stock_features(
             featured.loc[cutoff:].copy(),
             ticker,
             {t: d.loc[cutoff:] for t, d in all_ticker_data.items()},
-            TICKERS,
+            get_universe(),
         )
 
     numeric_df = featured.select_dtypes(include=[np.number])

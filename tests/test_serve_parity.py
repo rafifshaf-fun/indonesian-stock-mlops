@@ -272,7 +272,7 @@ def test_load_universe_context_reads_two_level_universe_from_disk(
 
     ``injected`` monkeypatches ``serve.load_universe_context`` itself, so until
     this test existed the body — ``pipeline.load_data``'s two-level-header
-    ``read_csv``, the ``TICKERS`` loop, its ``KeyError`` skip, and the snapshot
+    ``read_csv``, the listed-ticker loop, its ``KeyError`` skip, and the snapshot
     cache — never executed and could have been deleted without a single failure.
     The "move the real data/raw/*.csv aside and the suite still passes" check in
     the task report demonstrates that gap rather than closing it.
@@ -280,12 +280,15 @@ def test_load_universe_context_reads_two_level_universe_from_disk(
     Fully offline: both inputs are written under ``tmp_path`` and the only paths
     consulted are those, so nothing in the real ``data/`` tree is read.
 
-    The synthetic universe holds three configured tickers plus one that is not
-    in ``TICKERS``, so the expectation below is a real intersection: the loop
-    must skip every configured ticker the file does not carry (42 of the 45
-    today) and must not key a symbol outside the universe.
+    The synthetic universe holds three listed tickers plus one that is not in
+    ``securities.csv``, so the expectation below is a real intersection: the
+    loop runs over every listed ticker (``all_tickers()``, ex-members included —
+    the cross-stock features need them on the dates they were members), must
+    skip every listed ticker the file does not carry and must not key a symbol
+    outside the universe.
     """
     import serve
+    from universe import get_universe
 
     universe = raw_ohlcv.copy()
     universe[("ZZZZ.JK", "Close")] = universe[("BBCA.JK", "Close")].to_numpy()
@@ -311,10 +314,11 @@ def test_load_universe_context_reads_two_level_universe_from_disk(
     assert "Close" in ihsg.columns and not ihsg.empty
 
     universe_tickers = set(raw.columns.get_level_values(0))
-    expected_keys = set(serve.TICKERS) & universe_tickers
-    assert expected_keys, "synthetic universe shares no ticker with config.TICKERS"
-    assert expected_keys < set(serve.TICKERS), (
-        "the fixture must leave TICKERS entries absent to exercise the KeyError skip"
+    listed = set(get_universe().all_tickers())
+    expected_keys = listed & universe_tickers
+    assert expected_keys, "synthetic universe shares no ticker with all_tickers()"
+    assert expected_keys < listed, (
+        "the fixture must leave listed tickers absent to exercise the KeyError skip"
     )
     assert set(all_ticker_data) == expected_keys
     assert "ZZZZ.JK" not in all_ticker_data

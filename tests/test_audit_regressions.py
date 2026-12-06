@@ -316,8 +316,8 @@ WINDOW_ALL_NAN_BY_TICKER = {
 #:   computed the family (``src/features/market.py:147-149``);
 #: * the artefact predates it, and the retrain that produced the current fleet
 #:   (``433765f``, 2026-10-14) was fitted on that artefact, so ADMR's model saw
-#:   these three columns as constant NaN.  Serving reads today's ``SECTORS``,
-#:   finds twelve peers, and computes real values for them.
+#:   these three columns as constant NaN.  Serving compares ADMR with its
+#:   point-in-time ``energy_mining`` peers and computes real values for them.
 #:
 #: This is the project rule "``TICKERS`` and ``SECTORS`` must stay in sync"
 #: arriving as a train/serve skew.  The remedy is a rebuild of the training
@@ -742,7 +742,6 @@ def hashlib_sha256(artifacts: pathlib.Path) -> str:
 # F3 / F5 — no retained schema column is all-NaN at inference
 # ═══════════════════════════════════════════════════════════════════════════════
 
-@pytest.mark.xfail(strict=True, reason="Task 12: the model index still maps the old 45 tickers; serve.load_universe_context loads the current universe, so ex-members have no OHLCV until the fleet is retrained")
 def test_no_all_nan_model_feature(features_history, mapped_models, monkeypatch):
     """F3/F5: no schema column is all-NaN for a ticker — over the whole fleet.
 

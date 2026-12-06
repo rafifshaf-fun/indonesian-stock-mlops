@@ -66,7 +66,7 @@ if "%user_choice%"=="2" (
     python src/ingest.py
 
     echo Step 2: Engineering features ^(CI mode^)...
-    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import TICKERS, DATA_PROCESSED_CSV_PATH; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_CSV_PATH, TICKERS, mode='ci')"
+    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import DATA_PROCESSED_CSV_PATH; from universe import get_universe; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_CSV_PATH, get_universe().all_tickers(), mode='ci')"
 
     echo Step 3: Training models...
     python src/train.py
@@ -82,7 +82,7 @@ if "%user_choice%"=="3" (
     python src/ingest.py
 
     echo Step 2: Engineering features ^(full mode^)...
-    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import TICKERS, DATA_PROCESSED_PATH; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_PATH, TICKERS, mode='full')"
+    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import DATA_PROCESSED_PATH; from universe import get_universe; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_PATH, get_universe().all_tickers(), mode='full')"
 
     echo Step 3: Training models...
     python src/train.py
