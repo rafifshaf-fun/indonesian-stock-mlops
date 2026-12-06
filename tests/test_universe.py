@@ -191,3 +191,57 @@ def test_get_universe_caches_and_resets(monkeypatch, tmp_path):
         assert universe.get_universe() is not first
     finally:
         universe.reset_universe_cache()
+
+
+def test_a_minus_token_with_no_spell_ending_before_the_effective_date_is_rejected(tmp_path):
+    reviews = [REVIEWS[0], ("2026-01-12", "2026-01-05", "IDX-2", "-B +D")]
+    with pytest.raises(UniverseError, match="lq45_reviews.csv.*-B.JK.*ending 2026-01-09"):
+        make_universe(tmp_path, reviews=reviews)
+
+
+def test_a_spell_end_no_review_explains_is_rejected_even_when_its_start_is(tmp_path):
+    reviews = [REVIEWS[0], ("2026-01-12", "2026-01-05", "IDX-2", "+D")]
+    with pytest.raises(UniverseError, match="lq45_membership.csv.*A.JK ends 2026-01-09"):
+        make_universe(tmp_path, reviews=reviews)
+
+
+def test_the_baseline_reviews_minus_token_needs_no_spell(tmp_path):
+    reviews = [("2026-01-05", "2025-12-29", "IDX-1", "-E"), REVIEWS[1]]
+    u = make_universe(tmp_path, reviews=reviews)
+    assert u.earliest_verified() == d("2026-01-05")
+
+
+def test_a_spell_ending_before_the_baseline_needs_no_review(tmp_path):
+    spells = SPELLS + [
+        ("B.JK", "2025-12-01", "2026-01-02", "IDX-0"),
+        ("C.JK", "2025-12-01", "2026-01-02", "IDX-0"),
+        ("E.JK", "2025-12-01", "2026-01-02", "IDX-0"),
+    ]
+    spells = [s for s in spells if s[0] not in ("B.JK", "C.JK") or s[1] != "2026-01-05"] + [
+        ("B.JK", "2026-01-05", "", "IDX-1"), ("C.JK", "2026-01-05", "", "IDX-1")]
+    u = make_universe(tmp_path, spells=spells)
+    assert u.members_on(d("2026-01-02")) == ["B.JK", "C.JK", "E.JK"]
+    assert u.members_on(d("2026-01-05")) == ["A.JK", "B.JK", "C.JK"]
+
+
+def test_an_announced_entrant_is_absent_before_it_is_effective(tmp_path):
+    u = make_universe(tmp_path)
+    assert "D.JK" not in u.members_on(d("2026-01-09"))
+    assert "D.JK" in u.members_from(d("2026-01-09"))
+
+
+def test_hand_entered_tickers_are_stripped_and_upper_cased(tmp_path):
+    securities = [(t.lower(), n, s) for t, n, s in SECURITIES]
+    spells = [(t.lower(), a, b, c) for t, a, b, c in SPELLS]
+    u = make_universe(tmp_path, securities=securities, spells=spells)
+    assert u.members_on(d("2026-01-09")) == ["A.JK", "B.JK", "C.JK"]
+    assert u.sector_of("A.JK") == "banking"
+
+
+def test_a_ticker_without_the_jk_suffix_is_rejected(tmp_path):
+    spells = [("B", *SPELLS[1][1:])] + SPELLS[:1] + SPELLS[2:]
+    with pytest.raises(UniverseError, match=r"lq45_membership.csv row 2.*\.JK"):
+        make_universe(tmp_path, spells=spells)
+    securities = SECURITIES + [("BBCA", "Bank", "banking")]
+    with pytest.raises(UniverseError, match=r"securities.csv row 7.*\.JK"):
+        make_universe(tmp_path, securities=securities)

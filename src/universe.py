@@ -93,6 +93,13 @@ def _parse_date(name: str, row: int, column: str, text: str) -> date:
         raise UniverseError(f"{name} row {row}: {column} {text!r} is not an ISO date") from None
 
 
+def _ticker(name: str, row: int, text: str) -> str:
+    ticker = text.strip().upper()
+    if not ticker.endswith(".JK") or len(ticker) <= 3:
+        raise UniverseError(f"{name} row {row}: ticker {text!r} must carry the .JK suffix")
+    return ticker
+
+
 def _require_trading_day(name: str, row: int, column: str, day: date) -> None:
     if not is_trading_day(day):
         raise UniverseError(f"{name} row {row}: {column} {day} is not a trading day")
@@ -102,6 +109,13 @@ def _previous_trading_day(day: date) -> date:
     day -= timedelta(days=1)
     while not is_trading_day(day):
         day -= timedelta(days=1)
+    return day
+
+
+def _next_trading_day(day: date) -> date:
+    day += timedelta(days=1)
+    while not is_trading_day(day):
+        day += timedelta(days=1)
     return day
 
 
@@ -136,8 +150,7 @@ class Universe:
         sec_df = _read(root, _SECURITIES, ["ticker", "name", "sector"])
         securities: dict[str, tuple[str, str]] = {}
         for i, (ticker, name, sector) in enumerate(sec_df.itertuples(index=False), start=2):
-            if not ticker:
-                raise UniverseError(f"{_SECURITIES} row {i}: ticker is empty")
+            ticker = _ticker(_SECURITIES, i, ticker)
             if ticker in securities:
                 raise UniverseError(f"{_SECURITIES} row {i}: duplicate ticker {ticker}")
             if sector not in SECTOR_NAMES:
@@ -157,6 +170,7 @@ class Universe:
         df = _read(root, _MEMBERSHIP, ["ticker", "start", "end", "source"])
         spells = []
         for i, (ticker, start_s, end_s, source) in enumerate(df.itertuples(index=False), start=2):
+            ticker = _ticker(_MEMBERSHIP, i, ticker)
             if ticker not in securities:
                 raise UniverseError(
                     f"{_MEMBERSHIP} row {i}: ticker {ticker!r} is not in {_SECURITIES}")
@@ -334,13 +348,6 @@ class Universe:
                 if latest < day <= today:
                     missed.append(day)
         return missed
-
-
-def _next_trading_day(day: date) -> date:
-    day += timedelta(days=1)
-    while not is_trading_day(day):
-        day += timedelta(days=1)
-    return day
 
 
 _CACHED: Universe | None = None
