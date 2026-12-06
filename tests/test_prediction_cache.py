@@ -580,7 +580,7 @@ def test_coverage_cannot_exceed_the_universe(cache_db):
     """
     import serve
 
-    universe = list(serve.TICKERS)
+    universe = serve.get_universe().current_members()
     assert len(universe) == 45, len(universe)
 
     first = ["rsi"]

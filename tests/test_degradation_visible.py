@@ -762,12 +762,12 @@ def test_a_failing_batch_ticker_is_502_not_a_sell(monkeypatch):
     monkeypatch.setattr(serve, "load_best_model", lambda ticker: (_StubModel(), list(SCHEMA)))
 
     def explode(*args, **kwargs):
-        raise ValueError("feature build failed for BROKEN.JK")
+        raise ValueError("feature build failed for BBRI.JK")
 
     _stub_batch_io(monkeypatch)
     monkeypatch.setattr(serve, "build_inference_features", explode)
 
-    response = client.post("/predict/batch", json={"tickers": ["BROKEN.JK"]})
+    response = client.post("/predict/batch", json={"tickers": ["BBRI.JK"]})
 
     assert response.status_code == 502, response.text
     body = response.json()

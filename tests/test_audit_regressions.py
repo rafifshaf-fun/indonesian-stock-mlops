@@ -1727,17 +1727,17 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
 
     # ── Failure 2: the feature build fails ───────────────────────────────────
     def explode(*args, **kwargs):
-        raise ValueError("feature build failed for BROKEN.JK")
+        raise ValueError("feature build failed for BBRI.JK")
 
     monkeypatch.setattr(serve, "build_inference_features", explode)
-    broken = client.post("/predict/batch", json={"tickers": ["BROKEN.JK"]})
+    broken = client.post("/predict/batch", json={"tickers": ["BBRI.JK"]})
 
     # The other cause, and its own exact status — 502 is not an alternative to
     # the 404 above, it is what a server-side build failure answers.
     assert broken.status_code == 502, broken.text
     broken_body = broken.json()
     assert "detail" in broken_body, broken_body
-    assert "BROKEN.JK" in broken_body["detail"], broken_body
+    assert "BBRI.JK" in broken_body["detail"], broken_body
     print(f"F12 failing feature build: HTTP {broken.status_code} {broken.text}")
 
     # Neither failure response carries a field a caller could trade on.  The
@@ -1749,15 +1749,15 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
             f"field {field!r}: {response.text}"
         )
         assert field not in broken.text, (
-            f"the failure response for BROKEN.JK carries a signal-shaped field "
+            f"the failure response for BBRI.JK carries a signal-shaped field "
             f"{field!r}: {broken.text}"
         )
 
     deleted_shape = serve.PredictResponse(
-        ticker="BROKEN.JK",
+        ticker="BBRI.JK",
         prediction=0,
         probability_up=0.0,
-        signal="ERROR: feature build failed for BROKEN.JK",
+        signal="ERROR: feature build failed for BBRI.JK",
     ).model_dump()
     deleted_text = json.dumps(deleted_shape)
     for field in SIGNAL_SHAPED_FIELDS:

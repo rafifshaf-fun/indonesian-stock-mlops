@@ -20,7 +20,7 @@ import asyncio
 import traceback
 
 from config import (
-    TICKERS, MLFLOW_EXPERIMENT, FEATURE_FLAGS, get_logger,
+    MLFLOW_EXPERIMENT, FEATURE_FLAGS, get_logger,
 )
 from features import (
     fetch_fundamentals_status, fetch_usdidr, fetch_fred_macro, fetch_bi_rate,
@@ -41,6 +41,7 @@ from features.pipeline import build_features
 from features.schema import FeatureSchemaError, align_to_schema
 from model_store import ModelNotFound, load_model_for, load_model_index
 from universe import get_universe
+from market_calendar import wib_today
 
 logger = get_logger(__name__)
 
@@ -111,6 +112,24 @@ async def startup_load_index():
             "until scripts/build_model_index.py has been run"
         )
 
+    # The universe is evaluated now, but serving re-evaluates it per request, so
+    # this is a startup report and not a snapshot the API depends on.
+    universe = get_universe()
+    today = wib_today()
+    unmodelled = [t for t in universe.current_members() if t not in _model_index]
+    if unmodelled:
+        logger.warning(
+            "%d current LQ45 member(s) have no trained model and will answer 404 "
+            "until they are trained: %s", len(unmodelled), ", ".join(unmodelled),
+        )
+    stale = universe.review_staleness(today)
+    if stale:
+        logger.warning(
+            "LQ45 membership review is stale: no review recorded on or after %s; "
+            "update data/universe/lq45_reviews.csv",
+            ", ".join(d.isoformat() for d in stale),
+        )
+
     # Warm up cache in background (don't block startup)
     asyncio.create_task(_warmup_model_cache())
     # Also pre-warm prediction cache for fastest-first-hit
@@ -121,7 +140,9 @@ async def _warmup_model_cache():
     """Gradually warm up model cache in background after startup."""
     logger.info("Background model warmup started (%d tickers)", len(_model_index))
     loaded = 0
-    for ticker in list(_model_index)[:10]:  # Top 10 only
+    members = set(get_universe().current_members())
+    warm = [t for t in _model_index if t in members][:10]  # first 10 current members
+    for ticker in warm:
         if ticker in model_cache:
             continue
         try:
@@ -135,13 +156,18 @@ async def _warmup_model_cache():
     logger.info("Background warmup complete: %d models loaded", loaded)
 
 
+#: The most liquid names, warmed first at startup (filtered to current members).
+PREDICTION_WARMUP_PRIORITY = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
+
+
 async def _warmup_prediction_cache():
     """Pre-warm prediction cache for a few key tickers after startup.
 
     Warms only the top 5 most liquid tickers to avoid Yahoo Finance rate limits.
     Remaining tickers are cached on first user request.
     """
-    priority = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
+    members = set(get_universe().current_members())
+    priority = [t for t in PREDICTION_WARMUP_PRIORITY if t in members]
     logger.info("Prediction cache pre-warm started (top %d tickers)...", len(priority))
     warmed = 0
     for ticker in priority:
@@ -618,6 +644,42 @@ def refresh_daily_cache():
         _macro_outcomes[today] = f"daily macro cache refresh failed ({type(e).__name__}: {e})"
         logger.warning("Cache refresh failed: %s", e)
 
+def _require_servable(ticker: str) -> None:
+    """Refuse a ticker that is not a current LQ45 member, with the reason why.
+
+    Membership is read per call against the WIB date, so a change dated in the
+    future takes effect in a running API on its effective day.  Called before any
+    cache lookup, model load or network call.
+
+    Raises:
+        HTTPException: ``404`` for a ticker that was never a member, one that has
+            been announced but has not yet started, or one that has left.
+    """
+    uni = get_universe()
+    # Listed in securities.csv but never in a spell is still never a member.
+    if ticker not in uni.all_tickers() or not uni.membership(ticker):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown ticker {ticker}: it has never been an LQ45 member",
+        )
+    if ticker in uni.current_members():
+        return
+    today = wib_today()
+    spells = uni.membership(ticker)
+    future = [s.start for s in spells if s.start > today]
+    if future:
+        raise HTTPException(
+            status_code=404,
+            detail=f"{ticker} joins LQ45 on {min(future).isoformat()}; "
+                   "predictions start then",
+        )
+    ends = [s.end for s in spells if s.end is not None]
+    raise HTTPException(
+        status_code=404,
+        detail=f"{ticker} left LQ45 on {max(ends).isoformat()}; predictions stopped",
+    )
+
+
 def load_best_model(ticker: str) -> tuple[Any, list[str]]:
     """Load the model the index maps to ``ticker``, with its feature contract.
 
@@ -649,7 +711,10 @@ def load_best_model(ticker: str) -> tuple[Any, list[str]]:
         # else, so an unmapped ticker used to vanish without a line anywhere.
         # Deliberately not ``error``: no server fault occurred.
         logger.warning("No model mapped to %s: %s", ticker, e)
-        raise HTTPException(status_code=404, detail=f"No model found for {ticker}") from e
+        raise HTTPException(
+            status_code=404,
+            detail=f"{ticker} is an LQ45 member but has no trained model yet",
+        ) from e
     except FeatureSchemaError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -957,7 +1022,8 @@ def root():
 
 @app.get("/tickers")
 def list_tickers():
-    return {"tickers": TICKERS, "count": len(TICKERS)}
+    members = get_universe().current_members()
+    return {"tickers": members, "count": len(members)}
 
 @app.get("/health")
 def health():
@@ -1177,11 +1243,12 @@ def cache_status():
     cached_count = row[0] if row else 0
     total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
     conn.close()
+    n_members = len(get_universe().current_members())
     return {
         "cached_today": cached_count,
         "total_cached": total,
-        "total_tickers": len(TICKERS),
-        "coverage": f"{cached_count}/{len(TICKERS)} ({cached_count*100//len(TICKERS)}%)",
+        "total_tickers": n_members,
+        "coverage": f"{cached_count}/{n_members} ({cached_count*100//n_members}%)",
     }
 
 @app.post("/predict", response_model=PredictResponse)
@@ -1192,6 +1259,9 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
     On cache miss, downloads data + computes features (~5-15s).
     """
     try:
+        # 0. Membership first: before the cache, a model load or any network call.
+        _require_servable(request.ticker)
+
         # 1. Trigger background cache refresh
         background_tasks.add_task(refresh_daily_cache)
 
@@ -1368,6 +1438,9 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
     async def predict_single(ticker: str) -> PredictResponse:
         """Predict for one ticker (used with asyncio.gather)."""
         try:
+            # Before the download: a refused ticker costs no network call, and
+            # its 404 fails the whole batch (all-or-nothing, as for any HTTPException).
+            _require_servable(ticker)
             df = await asyncio.to_thread(
                 yf.download, ticker, period="250d", auto_adjust=True, progress=False
             )

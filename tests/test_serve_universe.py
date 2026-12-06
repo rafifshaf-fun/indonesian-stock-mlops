@@ -1,0 +1,268 @@
+"""Serving answers by membership (dynamic LQ45 universe, Task 8).
+
+``TestClient(serve.app)`` is constructed directly and never entered, so no startup
+hook runs; the startup function is called by hand.  The universe is synthetic, the
+clock is a mutable cell patched where ``serve`` and ``universe`` look it up, and
+``yf.download`` raises if anything reaches it, so "refused before any network call"
+is an assertion rather than a hope.
+"""
+import asyncio
+import logging
+import warnings
+from datetime import date
+
+import pytest
+
+from .test_universe import make_universe
+
+with warnings.catch_warnings(record=True):
+    warnings.simplefilter("always")
+    from fastapi.testclient import TestClient
+
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore",
+        message="SelectableGroups dict interface is deprecated",
+        category=DeprecationWarning,
+    )
+    warnings.filterwarnings(
+        "ignore", message=r"(?s).*on_event is deprecated.*",
+        category=DeprecationWarning,
+    )
+    import serve
+
+import universe as universe_module
+from model_store import ModelNotFound
+
+pytestmark = [
+    pytest.mark.filterwarnings(
+        "ignore:SelectableGroups dict interface is deprecated:DeprecationWarning"
+    ),
+    pytest.mark.filterwarnings(
+        r"ignore:(?s).*on_event is deprecated.*:DeprecationWarning"
+    ),
+]
+
+SECURITIES = [
+    ("A.JK", "Alpha", "banking"),
+    ("B.JK", "Beta", "banking"),
+    ("C.JK", "Gamma", "consumer"),
+    ("D.JK", "Delta", "banking"),
+    ("E.JK", "Epsilon", "telco"),
+    ("W.JK", "Whiskey", "telco"),
+]
+# A leaves after 2026-01-09, D joins 2026-01-12, C leaves after 2026-02-27, E joins
+# 2026-03-02.  W is listed but has never been a member.
+SPELLS = [
+    ("A.JK", "2026-01-05", "2026-01-09", "IDX-1"),
+    ("B.JK", "2026-01-05", "", "IDX-1"),
+    ("C.JK", "2026-01-05", "2026-02-27", "IDX-1"),
+    ("D.JK", "2026-01-12", "", "IDX-2"),
+    ("E.JK", "2026-03-02", "", "IDX-3"),
+]
+REVIEWS = [
+    ("2026-01-05", "2025-12-29", "IDX-1", ""),
+    ("2026-01-12", "2026-01-05", "IDX-2", "-A +D"),
+    ("2026-03-02", "2026-02-20", "IDX-3", "-C +E"),
+]
+
+UNKNOWN_DETAIL = "Unknown ticker {t}: it has never been an LQ45 member"
+LEFT_DETAIL = "{t} left LQ45 on {d}; predictions stopped"
+JOINS_DETAIL = "{t} joins LQ45 on {d}; predictions start then"
+NO_MODEL_DETAIL = "{t} is an LQ45 member but has no trained model yet"
+
+
+class Clock:
+    def __init__(self, today):
+        self.today = today
+
+    def __call__(self):
+        return self.today
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    uni = make_universe(
+        tmp_path, securities=SECURITIES, spells=SPELLS, reviews=REVIEWS, index_size=3
+    )
+    clock = Clock(date(2026, 1, 12))
+    monkeypatch.setattr(serve, "get_universe", lambda: uni)
+    monkeypatch.setattr(serve, "wib_today", clock)
+    monkeypatch.setattr(universe_module, "wib_today", clock)
+
+    downloads = []
+
+    def no_network(*args, **kwargs):
+        downloads.append(args)
+        raise AssertionError(f"network reached: yf.download{args}")
+
+    monkeypatch.setattr(serve.yf, "download", no_network)
+    # Every ticker is a current member without a model unless a test says otherwise.
+    def no_model(ticker):
+        raise ModelNotFound(f"nothing mapped to {ticker}")
+
+    monkeypatch.setattr(serve, "load_model_for", no_model)
+    monkeypatch.setattr(serve, "model_cache", {})
+    monkeypatch.setattr(serve, "refresh_daily_cache", lambda: None)
+    monkeypatch.setattr(serve, "_model_index", {})
+
+    class World:
+        pass
+
+    w = World()
+    w.uni, w.clock, w.downloads = uni, clock, downloads
+    w.client = TestClient(serve.app)
+    return w
+
+
+def _detail(response):
+    return response.json()["detail"]
+
+
+def test_unknown_ticker_is_refused_with_its_own_reason(world):
+    for ticker in ("ZZZZ.JK", "W.JK"):
+        r = world.client.post("/predict", json={"ticker": ticker})
+        assert r.status_code == 404
+        assert _detail(r) == UNKNOWN_DETAIL.format(t=ticker)
+    assert world.downloads == []
+
+
+def test_an_ex_member_is_refused_with_the_date_it_left(world):
+    r = world.client.post("/predict", json={"ticker": "A.JK"})
+    assert r.status_code == 404
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    assert world.downloads == []
+
+
+def test_an_announced_entrant_is_refused_until_its_start_date(world):
+    r = world.client.post("/predict", json={"ticker": "E.JK"})
+    assert r.status_code == 404
+    assert _detail(r) == JOINS_DETAIL.format(t="E.JK", d="2026-03-02")
+    assert world.downloads == []
+
+
+def test_a_current_member_without_a_model_says_so(world):
+    r = world.client.post("/predict", json={"ticker": "B.JK"})
+    assert r.status_code == 404
+    assert _detail(r) == NO_MODEL_DETAIL.format(t="B.JK")
+
+
+def test_the_model_warning_is_still_logged_server_side(world, caplog):
+    with caplog.at_level(logging.WARNING):
+        world.client.post("/predict", json={"ticker": "B.JK"})
+    assert any("No model mapped to B.JK" in r.getMessage() for r in caplog.records)
+
+
+def test_the_switch_happens_on_the_effective_day_without_a_restart(world):
+    world.clock.today = date(2026, 1, 9)
+    before = world.client.post("/predict", json={"ticker": "D.JK"})
+    assert _detail(before) == JOINS_DETAIL.format(t="D.JK", d="2026-01-12")
+
+    world.clock.today = date(2026, 1, 12)
+    after = world.client.post("/predict", json={"ticker": "D.JK"})
+    assert _detail(after) == NO_MODEL_DETAIL.format(t="D.JK")
+
+    # And the leaver goes the other way across the same boundary.
+    still = world.client.post("/predict", json={"ticker": "A.JK"})
+    assert _detail(still) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    world.clock.today = date(2026, 1, 9)
+    assert _detail(world.client.post("/predict", json={"ticker": "A.JK"})) == \
+        NO_MODEL_DETAIL.format(t="A.JK")
+
+
+def test_tickers_lists_current_members(world):
+    body = world.client.get("/tickers").json()
+    assert body == {"tickers": ["B.JK", "C.JK", "D.JK"], "count": 3}
+    world.clock.today = date(2026, 3, 2)
+    body = world.client.get("/tickers").json()
+    assert body == {"tickers": ["B.JK", "D.JK", "E.JK"], "count": 3}
+
+
+def test_batch_with_an_ex_member_returns_404_naming_it(world):
+    r = world.client.post("/predict/batch", json={"tickers": ["B.JK", "A.JK"]})
+    assert r.status_code == 404
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    # B.JK is a member and is fetched; the refused ticker costs no network call.
+    assert ("A.JK",) not in world.downloads
+
+
+def test_cache_coverage_is_over_current_members(world, tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "cov.db"))
+    status = world.client.get("/cache").json()
+    assert status["total_tickers"] == 3
+    assert status["coverage"].startswith("0/3")
+
+
+def test_startup_warns_about_members_without_models_and_stale_reviews(
+    world, monkeypatch, caplog
+):
+    monkeypatch.setattr(serve, "load_model_index", lambda: {"B.JK": "folder"})
+    monkeypatch.setattr(serve, "_warmup_model_cache", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(serve, "_warmup_prediction_cache", lambda: asyncio.sleep(0))
+    world.clock.today = date(2026, 6, 1)
+    stale = world.uni.review_staleness(date(2026, 6, 1))
+    assert stale, "the synthetic universe must be stale on this date"
+
+    async def run():
+        await serve.startup_load_index()
+        await asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(run())
+
+    warnings_ = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    missing = [m for m in warnings_ if "no trained model" in m]
+    assert len(missing) == 1, warnings_
+    assert "D.JK" in missing[0] and "E.JK" in missing[0] and "B.JK" not in missing[0]
+    assert "2" in missing[0]
+    stale_msgs = [m for m in warnings_ if "review" in m.lower()]
+    assert len(stale_msgs) == 1, warnings_
+    for day in stale:
+        assert day.isoformat() in stale_msgs[0]
+
+
+def test_a_healthy_startup_logs_neither_warning(world, monkeypatch, caplog):
+    monkeypatch.setattr(
+        serve, "load_model_index",
+        lambda: {"B.JK": "f", "C.JK": "f", "D.JK": "f"},
+    )
+    monkeypatch.setattr(serve, "_warmup_model_cache", lambda: asyncio.sleep(0))
+    monkeypatch.setattr(serve, "_warmup_prediction_cache", lambda: asyncio.sleep(0))
+
+    async def run():
+        await serve.startup_load_index()
+        await asyncio.sleep(0)
+
+    with caplog.at_level(logging.WARNING):
+        asyncio.run(run())
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_model_warmup_takes_the_first_ten_current_members_in_the_index(
+    world, monkeypatch
+):
+    # A.JK is in the index but left; it must not be warmed.
+    monkeypatch.setattr(
+        serve, "_model_index", {"A.JK": "f", "B.JK": "f", "D.JK": "f", "E.JK": "f"}
+    )
+    loaded = []
+    monkeypatch.setattr(serve, "load_model_for", lambda t: loaded.append(t) or (t, []))
+    asyncio.run(serve._warmup_model_cache())
+    assert loaded == ["B.JK", "D.JK"]
+
+
+def test_prediction_warmup_keeps_its_priority_list_filtered_to_current_members(
+    world, monkeypatch
+):
+    monkeypatch.setattr(
+        serve, "PREDICTION_WARMUP_PRIORITY", ["A.JK", "B.JK", "E.JK", "D.JK"]
+    )
+    seen = []
+
+    def fake_best(ticker):
+        seen.append(ticker)
+        raise ModelNotFound(ticker)
+
+    monkeypatch.setattr(serve, "load_best_model", fake_best)
+    asyncio.run(serve._warmup_prediction_cache())
+    assert seen == ["B.JK", "D.JK"]
