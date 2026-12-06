@@ -266,21 +266,41 @@ def member_mask(ticker: str, dates: pd.DatetimeIndex) -> np.ndarray:
 
 
 def membership_coverage(universe) -> tuple:
-    """The date range the membership file covers: earliest verified to latest effective.
+    """The date range the membership file covers: earliest verified to latest effective."""
+    return universe.earliest_verified(), universe.latest_effective()
 
-    The universe exposes no "latest effective review date", so it is taken as
-    the latest spell start.  Every effective date that changes the membership
-    opens at least one spell (the index size is constant, so each exit is
-    paired with an entry on the same effective date); a trailing review that
-    changed nothing is not visible through the public API and is not counted.
+
+def member_buy_hold_return(prices: np.ndarray, member: np.ndarray) -> float:
+    """Buy-and-hold over the member days only, before costs.
+
+    Held from the first to the last usable close of each spell (a run of
+    consecutive member rows) and compounded across spells — the only days the
+    strategy itself can be invested.  For a ticker that is a member on every
+    row this is the window's close-to-close change.  ``nan`` when no spell has
+    two usable closes.
     """
-    starts = [
-        spell.start
-        for ticker in universe.all_tickers()
-        for spell in universe.membership(ticker)
-    ]
-    earliest = universe.earliest_verified()
-    return earliest, max(starts, default=earliest)
+    growth, held = 1.0, False
+    usable = np.isfinite(prices) & (prices > 0)
+    i, n = 0, len(prices)
+    while i < n:
+        if not member[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and member[j]:
+            j += 1
+        spell = prices[i:j][usable[i:j]]
+        if len(spell) >= 2:
+            growth *= spell[-1] / spell[0]
+            held = True
+        i = j
+    return float(growth - 1.0) if held else float("nan")
+
+
+def top_performers_header(results: pd.DataFrame) -> str:
+    """The CLI's results header, labelled when the run is survivorship-biased."""
+    label = SURVIVORSHIP_LABEL if results.attrs.get("survivorship_biased") else ""
+    return f"{label}Top Performers:"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -305,8 +325,12 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
     opened and an open one is sold at that day's close with the normal sell
     costs and slippage (``"SELL (membership exit)"`` when the model would have
     held), so no position survives into a non-member day; a stock that rejoins
-    trades again in its later spell.  The row guard still counts the windowed
-    rows, not the member days.
+    trades again in its later spell.  If that last close is unusable (missing
+    or not positive), the exit uses the spell's last usable close instead.
+    The row guard still counts the windowed rows, not the member days.  Sharpe
+    and max drawdown are computed over all windowed rows, non-member days
+    contributing zero returns; the buy-and-hold benchmark spans the member
+    days only (see :func:`member_buy_hold_return`).
 
     Args:
         ticker: Stock ticker
@@ -440,12 +464,14 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
 
     prices = ticker_df[close_col].values
 
+    last_usable_price, last_usable_row = float("nan"), -1
     for i in range(n):
         sell_type = "SELL"
+        leaving = bool(member[i]) and i + 1 < n and not member[i + 1]
         if member[i]:
             proba = model.predict_proba(X.iloc[[i]])[:, 1][0]
             predicted_signal = 1 if proba >= confidence_threshold else 0
-            if i + 1 < n and not member[i + 1]:
+            if leaving:
                 # The last member day of a spell: no new entry, and an open
                 # position is sold at this day's close with the normal sell
                 # costs, so it never survives into a non-member day.
@@ -460,10 +486,33 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
         price = prices[i]
 
         if np.isnan(price) or price <= 0:
+            if leaving and in_position:
+                # No usable close on the last member day: exit at the last
+                # usable close of this spell instead (the entry day's at the
+                # latest), so the position never survives into a non-member
+                # day.  The trade is dated on the day whose close it uses.
+                proceeds = current_shares * last_usable_price
+                cost = costs_for(proceeds, side="sell", slippage_bps=slippage_bps)
+                pnl = proceeds - current_shares * entry_price - cost
+                current_cash += proceeds - cost
+                in_position = False
+                trades_taken.append({
+                    "date": str(ticker_df.index[last_usable_row].date()),
+                    "type": "SELL (membership exit)",
+                    "price": last_usable_price,
+                    "shares": current_shares,
+                    "cost": cost,
+                    "pnl": round(pnl, 2),
+                    "pnl_pct": round(pnl / (current_shares * entry_price) * 100, 2) if current_shares > 0 else 0,
+                    "confidence": round(proba, 4),
+                })
+                current_shares = 0
             capital[i] = current_cash + current_shares * price if in_position else current_cash
             cash[i] = current_cash
             stock_value[i] = current_shares * price
             continue
+        if member[i]:
+            last_usable_price, last_usable_row = price, i
 
         # BUY signal
         if predicted_signal == 1 and not in_position:
@@ -554,18 +603,17 @@ def backtest_ticker(ticker: str, df_features: pd.DataFrame,
     avg_win = np.mean([t["pnl"] for t in trades_taken if t.get("pnl", 0) > 0]) if wins else 0.0
     avg_loss = np.mean([t["pnl"] for t in trades_taken if t.get("pnl", 0) < 0]) if n_trades - len(wins) > 0 else 0.0
 
-    # ── Buy-and-hold, over the same window ────────────────────────────────
+    # ── Buy-and-hold, over the same member days ───────────────────────────
     # R4: the summary line used to call ``(total_return > 0).sum()`` "tickers
     # beating buy-hold", which is a count of profitable tickers, not a
     # benchmark.  This is the comparison that label claimed to be: the
-    # close-to-close price change of the window, 100% invested and before
-    # costs.  It is deliberately not adjusted for the strategy's 25% position
-    # size — the strategy's return is what it is, and the benchmark is stated.
-    valid_prices = prices[np.isfinite(prices) & (prices > 0)]
-    if len(valid_prices) >= 2:
-        buy_hold_return = float(valid_prices[-1] / valid_prices[0] - 1.0)
-    else:
-        buy_hold_return = float("nan")
+    # close-to-close price change, 100% invested and before costs — held within
+    # each membership spell and compounded across spells, because those are
+    # the only days the strategy can be invested.  For an always-member ticker
+    # it is the window's close-to-close change.  It is deliberately not
+    # adjusted for the strategy's 25% position size — the strategy's return is
+    # what it is, and the benchmark is stated.
+    buy_hold_return = member_buy_hold_return(prices, member)
     beats_buy_hold = bool(
         np.isfinite(buy_hold_return) and total_return > buy_hold_return
     )
@@ -893,19 +941,20 @@ def run_backtest(tickers: list = None, confidence_threshold: float = DEFAULT_CON
              results_df["win_rate"].mean() * 100)
         # R4: the old line counted ``(total_return > 0).sum()`` — profitable
         # tickers, not a benchmark.  This compares each ticker's return to the
-        # close-to-close price change of the same window (100% invested, before
-        # costs), which is what the label says.
+        # close-to-close price change over the same member days (100% invested,
+        # before costs), which is what the label says.
         _say(
             logging.INFO,
             "Tickers beating buy-hold: %d/%d (strategy total return vs "
-            "close-to-close buy-and-hold over the same window, 100%% invested, "
-            "before costs)",
+            "close-to-close buy-and-hold over the same member days, 100%% "
+            "invested, before costs)",
             int(results_df["beats_buy_hold"].sum()), len(results_df),
         )
         _say(logging.INFO, "=" * 70)
 
         # Log summary to MLflow
         with mlflow.start_run(run_name="summary"):
+            mlflow.log_params({"survivorship_biased": str(biased)})
             summary = {
                 "avg_return": results_df["total_return"].mean(),
                 "avg_sharpe": results_df["sharpe_ratio"].mean(),
@@ -1005,5 +1054,5 @@ if __name__ == "__main__":
         parser.error(str(e))
 
     if results is not None and len(results) > 0:
-        print("\nTop Performers:")
+        print("\n" + top_performers_header(results))
         print(results.sort_values("sharpe_ratio", ascending=False).to_string(index=False))

@@ -245,3 +245,12 @@ def test_a_ticker_without_the_jk_suffix_is_rejected(tmp_path):
     securities = SECURITIES + [("BBCA", "Bank", "banking")]
     with pytest.raises(UniverseError, match=r"securities.csv row 7.*\.JK"):
         make_universe(tmp_path, securities=securities)
+
+
+def test_latest_effective_is_the_last_review_rows_effective_date(tmp_path):
+    assert make_universe(tmp_path).latest_effective() == d("2026-01-12")
+
+
+def test_latest_effective_counts_a_review_that_changed_nothing(tmp_path):
+    reviews = REVIEWS + [("2026-02-02", "2026-01-26", "IDX-3", "")]
+    assert make_universe(tmp_path, reviews=reviews).latest_effective() == d("2026-02-02")

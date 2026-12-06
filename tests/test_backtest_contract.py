@@ -204,15 +204,13 @@ def test_the_evaluation_frame_is_the_full_mode_training_artefact(evaluation_fram
     assert "vp_poc" in parquet_only
 
 
+@pytest.mark.xfail(strict=True, reason="Task 12: the full-mode rebuild adds the 14 window members the frame lacks")
 def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
-    """The frame is the window's rows, for stocks the dated universe knows.
+    """The frame is the window's rows, for every stock the window measures.
 
-    It used to be compared with ``config.TICKERS``, but that is now the
-    *current* LQ45, not the universe a 2024 window measures.  The backtest's
-    universe is point-in-time (``members_during`` the window, each ticker masked
-    per day), and the frame carries rows for listed stocks beyond it, so the
-    contract is: every ticker in the frame is in ``securities.csv``, and the
-    frame holds rows for members of the window.
+    The universe a window measures is point-in-time: every ticker that was an
+    LQ45 member at some point in it (``members_during``), not ``config.TICKERS``,
+    which is today's index.  The frame must carry rows for each of them.
     """
     from universe import get_universe
 
@@ -220,12 +218,14 @@ def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
     assert evaluation_frame.index.min() >= pd.Timestamp(WINDOW_START)
     assert evaluation_frame.index.max() <= pd.Timestamp(WINDOW_END)
     universe = get_universe()
-    tickers = set(evaluation_frame["ticker"].unique())
-    assert tickers <= set(universe.all_tickers())
-    window_members = universe.members_during(
+    frame_tickers = set(evaluation_frame["ticker"].unique())
+    assert frame_tickers <= set(universe.all_tickers())
+    window_members = set(universe.members_during(
         pd.Timestamp(WINDOW_START).date(), pd.Timestamp(WINDOW_END).date()
+    ))
+    assert window_members <= frame_tickers, (
+        f"window members missing from the frame: {sorted(window_members - frame_tickers)}"
     )
-    assert tickers & set(window_members)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

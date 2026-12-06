@@ -335,6 +335,10 @@ class Universe:
     def earliest_verified(self) -> date:
         return self._reviews[0].effective
 
+    def latest_effective(self) -> date:
+        """The last review row's effective date, including a review that changed nothing."""
+        return self._reviews[-1].effective
+
     def review_staleness(self, today: date) -> list[date]:
         """Quarterly effective dates (first trading day of Feb/May/Aug/Nov) that have
         passed with no review on or after them."""

@@ -107,6 +107,7 @@ class _FakeMlflow:
 
     def __init__(self) -> None:
         self.params: dict = {}
+        self.params_by_run: dict[str, dict] = {}
         self.metrics: dict = {}
         self.runs: list[str] = []
 
@@ -115,6 +116,7 @@ class _FakeMlflow:
 
     def start_run(self, run_name=None, **kwargs):
         self.runs.append(run_name)
+        self.params_by_run.setdefault(run_name, {})
         return self
 
     def __enter__(self):
@@ -125,6 +127,7 @@ class _FakeMlflow:
 
     def log_params(self, params):
         self.params.update(params)
+        self.params_by_run[self.runs[-1]].update(params)
 
     def log_metrics(self, metrics):
         self.metrics.update(metrics)
@@ -219,6 +222,60 @@ def test_a_ticker_never_a_member_in_the_window_is_skipped_with_its_reason(univer
     assert reasons == {"W.JK": SKIP_REASON, "Z.JK": SKIP_REASON}
 
 
+@pytest.mark.parametrize("bad_close", [np.nan, 0.0])
+def test_an_unusable_last_member_close_exits_at_the_last_usable_member_close(
+    universe, model, bad_close
+):
+    """No usable close on 2025-06-30: the exit uses the last usable member-day
+    close instead, so the position still never survives into July."""
+    frame = _frame("X.JK")
+    frame.loc[LAST_MEMBER_DAY_X, "Close"] = bad_close
+    member_rows = frame.index[frame.index < LAST_MEMBER_DAY_X]
+    last_usable = member_rows[-1]
+
+    result = backtest.backtest_ticker("X.JK", frame)
+
+    trades = result["trades"]
+    exits = [t for t in trades if t["type"] == "SELL (membership exit)"]
+    assert len(exits) == 1, trades
+    assert exits[0]["price"] == pytest.approx(frame.loc[last_usable, "Close"])
+    assert pd.Timestamp(exits[0]["date"]) == last_usable
+    assert not [t for t in trades
+                if LAST_MEMBER_DAY_X <= pd.Timestamp(t["date"]) < X_REJOINS], (
+        "a position survived past the last member day"
+    )
+    gap = (frame.index >= LAST_MEMBER_DAY_X) & (frame.index < X_REJOINS)
+    equity = _equity(result)[gap]
+    assert equity.notna().all() and equity.nunique() == 1
+
+
+def test_buy_and_hold_for_an_always_member_is_the_window_change(universe, model):
+    frame = _frame("Y.JK")
+
+    result = backtest.backtest_ticker("Y.JK", frame)
+
+    close = frame["Close"]
+    assert result["metrics"]["buy_hold_return_pct"] == pytest.approx(
+        round((close.iloc[-1] / close.iloc[0] - 1) * 100, 2)
+    )
+
+
+def test_buy_and_hold_spans_member_days_only(universe, model):
+    """X is held 2025-05-01..06-30, then 09-01..the end; the gap is in cash."""
+    frame = _frame("X.JK")
+    close = frame["Close"]
+    first = close[close.index <= LAST_MEMBER_DAY_X]
+    second = close[close.index >= X_REJOINS]
+    expected = ((first.iloc[-1] / first.iloc[0])
+                * (second.iloc[-1] / second.iloc[0]) - 1) * 100
+
+    result = backtest.backtest_ticker("X.JK", frame)
+
+    assert result["metrics"]["buy_hold_return_pct"] == pytest.approx(round(expected, 2))
+    whole_window = (close.iloc[-1] / close.iloc[0] - 1) * 100
+    assert result["metrics"]["buy_hold_return_pct"] < whole_window - 1
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # run_backtest: the default universe, the coverage refusal and the headline
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -292,13 +349,15 @@ def test_the_flag_runs_it_and_labels_every_line(
 ):
     frame = pd.concat([_frame(t, start="2024-12-02", periods=160)
                        for t in ("X.JK", "Y.JK")]).sort_index()
-    _isolate_run(monkeypatch, tmp_path, frame)
+    fake = _isolate_run(monkeypatch, tmp_path, frame)
     caplog.set_level(logging.INFO)
 
     results = backtest.run_backtest(start="2024-12-02", allow_survivorship_bias=True)
 
     assert sorted(results["ticker"]) == ["X.JK", "Y.JK"]
     assert results.attrs["survivorship_biased"] is True
+    assert fake.params_by_run["summary"]["survivorship_biased"] == "True"
+    assert backtest.top_performers_header(results).startswith(PREFIX)
 
     messages = [record.getMessage() for record in caplog.records]
     first = next(i for i, m in enumerate(messages) if "BACKTEST SUMMARY" in m)
@@ -322,6 +381,7 @@ def test_a_window_inside_coverage_is_not_labelled(
 
     assert results.attrs["survivorship_biased"] is False
     assert not any(PREFIX in record.getMessage() for record in caplog.records)
+    assert not backtest.top_performers_header(results).startswith(PREFIX)
 
 
 def _stubbed_result(ticker, total_return, member_days):
@@ -376,3 +436,4 @@ def test_headline_is_weighted_by_member_days(universe, monkeypatch, tmp_path, ca
     assert "member-day-weighted" in text and "6.00%" in text
     assert "unweighted" in text and "0.00%" in text
     assert "Avg Return: 0.00%" in text, "the existing summary line is kept"
+    assert "buy-and-hold over the same member days" in text
