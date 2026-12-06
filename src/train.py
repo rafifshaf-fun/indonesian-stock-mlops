@@ -2,6 +2,7 @@ import sys, os
 sys.path.insert(0, os.path.dirname(__file__))
 
 import pathlib
+from datetime import date, timedelta
 
 import pandas as pd
 import numpy as np
@@ -21,16 +22,18 @@ from xgboost import XGBClassifier
 import warnings
 
 from config import (
-    TICKERS, DATA_PROCESSED_PATH, DATA_PROCESSED_CSV_PATH,
+    DATA_PROCESSED_PATH, DATA_PROCESSED_CSV_PATH,
     MLFLOW_EXPERIMENT, MLFLOW_DB, TRAINING_CONFIG, get_logger,
 )
 from features.schema import (
     FeatureSchemaError, align_to_schema, candidate_columns, is_unproducible,
     log_feature_schema,
 )
+from market_calendar import wib_today
 from model_store import (
     MLMODEL_FILENAME, index_path, model_dir, set_model_root, write_model_index,
 )
+from universe import get_universe
 
 warnings.filterwarnings("ignore")
 logger = get_logger(__name__)
@@ -341,16 +344,47 @@ def _select_features_shap(X, y, top_k: int = SHAP_TOP_K) -> pd.DataFrame:
 
 # The pooled selection is deterministic but not free — one SHAP pass over every
 # ticker's rows — and `train()` is otherwise entered once per ticker, so the
-# result is memoised.  Keyed by (features path, selection mode, top_k): pointing
-# `--features` at another file inside one process must not reuse this file's
-# contract.  At most one entry is kept, because one run has one contract.
+# result is memoised.  Keyed by (features path, selection mode, top_k, cutoff,
+# tickers): pointing `--features` at another file inside one process must not
+# reuse this file's contract, and a different ticker list is a different pool.  At most one entry is kept, because one run has one contract.
 _GLOBAL_SCHEMA_CACHE: dict[tuple, list[str]] = {}
+
+
+def _member_rows_of(pooled: pd.DataFrame, tickers: list[str]) -> pd.DataFrame:
+    """The rows of ``tickers`` dated on a day that ticker was an index member.
+
+    Membership is asked once per distinct (ticker, date), not once per row.
+    Raises ``ValueError`` when nothing is left, because a selection over no rows
+    is no selection.
+    """
+    wanted = set(tickers)
+    pooled = pooled[pooled["ticker"].isin(wanted)]
+    universe = get_universe()
+    keep = pd.Series(False, index=range(len(pooled)))
+    dates = pd.DatetimeIndex(pooled.index).normalize()
+    labels = pooled["ticker"].to_numpy()
+    for ticker in wanted:
+        at = labels == ticker
+        if not at.any():
+            continue
+        member_days = {
+            day for day in dates[at].unique() if universe.is_member(ticker, day.date())
+        }
+        keep.iloc[np.flatnonzero(at)] = dates[at].isin(member_days)
+    member_rows = pooled[keep.to_numpy()]
+    if member_rows.empty:
+        raise ValueError(
+            f"none of the {len(wanted)} ticker(s) being trained has a row dated on a "
+            f"day it was an index member — nothing to select the shared schema from"
+        )
+    return member_rows
 
 
 def select_global_feature_schema(features_path: str | None = None, *,
                                  use_shap: bool = True,
                                  top_k: int = SHAP_TOP_K,
-                                 as_of=None) -> list[str]:
+                                 as_of=None,
+                                 tickers: list[str] | None = None) -> list[str]:
     """The one ordered feature list every ticker in this run is trained on.
 
     The audit found the 45 logged models carrying 45 *different* 60-name lists
@@ -371,6 +405,14 @@ def select_global_feature_schema(features_path: str | None = None, *,
     truncated, so the cutoff covers the selection too.  The cache key includes
     it: two cutoffs are two different contracts.
 
+    ``tickers`` names the fleet being trained.  When given, only those tickers'
+    rows are pooled, and only the rows dated on a day that ticker was an index
+    member (:meth:`universe.Universe.is_member`): a stock's pre-listing-in-the-
+    index history is not the population the models are judged on.  Each model's
+    own training rows are *not* filtered this way; only this shared selection
+    is.  ``None`` keeps the earlier behaviour (every row of the frame).  The list
+    is part of the cache key.
+
     Returns the ordered column names; the caller gets a copy, so a schema in the
     cache cannot be mutated in place.
     """
@@ -378,6 +420,7 @@ def select_global_feature_schema(features_path: str | None = None, *,
     key = (
         os.path.abspath(path), bool(use_shap), int(top_k),
         None if as_of is None else str(as_of),
+        None if tickers is None else tuple(sorted(set(tickers))),
     )
     if key in _GLOBAL_SCHEMA_CACHE:
         return list(_GLOBAL_SCHEMA_CACHE[key])
@@ -388,6 +431,12 @@ def select_global_feature_schema(features_path: str | None = None, *,
         logger.info(
             "As-of cutoff %s: %d row(s) available for the shared feature selection",
             pd.Timestamp(as_of).date(), len(pooled),
+        )
+    if tickers is not None:
+        pooled = _member_rows_of(pooled, tickers)
+        logger.info(
+            "Shared feature selection pooled over %d member-dated row(s) of %d ticker(s)",
+            len(pooled), len(set(tickers)),
         )
     X_pooled, y_pooled = prepare_xy(pooled)
 
@@ -435,6 +484,15 @@ def _expanding_cv_splits(X, n_splits=5, gap=10):
         yield np.arange(tr_end), np.arange(te_start, min(te_end, n))
 
 
+def _starts_after(df: pd.DataFrame, as_of) -> bool:
+    """Whether ``df`` has no row at or before ``as_of`` (an unparseable cutoff is False)."""
+    try:
+        cutoff = pd.Timestamp(as_of)
+    except (TypeError, ValueError):
+        return False  # let filter_as_of report it
+    return df.empty or bool(df.index.min() > cutoff)
+
+
 def train(ticker: str = "BBCA.JK", tune: bool = False, use_shap: bool = True,
           expand_cv: bool = True, blend_lgbm: bool = True,
           feature_columns: list[str] | None = None,
@@ -466,7 +524,14 @@ def train(ticker: str = "BBCA.JK", tune: bool = False, use_shap: bool = True,
     # The cutoff is applied *before* the row guard, so a ticker is judged on the
     # history it would actually train on: AADI.JK has 353 rows in the full
     # artefact but 114 before the 2025-06-12 cutoff.
-    df = filter_as_of(df, as_of)
+    if as_of is not None and _starts_after(df, as_of):
+        # A stock that joined the evaluation window has nothing at or before the
+        # cutoff.  ``filter_as_of`` refuses an empty selection (right for the
+        # pooled frame); for one ticker it is simply a ticker with no history to
+        # train on, which the guard below reports by name and count.
+        df = df.iloc[0:0]
+    else:
+        df = filter_as_of(df, as_of)
 
     if len(df) < MIN_ROWS:
         return logger.warning(
@@ -863,11 +928,61 @@ def missing_model_folders(entries, root=None) -> list[str]:
 # MAIN
 # ═══════════════════════════════════════════════════════════════════════════════
 
-if __name__ == "__main__":
+def resolve_tickers(universe, *, ticker=None, all_listed=False, as_of=None,
+                    eval_end=None, today=None) -> list[str]:
+    """The tickers this run trains, from the CLI's selection flags.
+
+    Precedence: ``ticker`` (anything in ``securities.csv``) > ``all_listed`` >
+    ``as_of`` with ``eval_end`` (everyone who was a member during the evaluation
+    window, which opens the day after the cutoff) > ``members_from(today)``,
+    the current members plus those already announced.
+
+    Raises:
+        ValueError: ``ticker`` is not a listed ticker, ``eval_end`` is given
+            without ``as_of``, or ``eval_end`` is not after ``as_of``.
+    """
+    if ticker is not None:
+        if ticker not in universe.all_tickers():
+            raise ValueError(
+                f"--ticker {ticker!r} is not in the universe's securities.csv"
+            )
+        return [ticker]
+    if eval_end is not None and as_of is None:
+        raise ValueError("--eval-end only applies with --as-of")
+    if as_of is not None and eval_end is not None:
+        if eval_end <= as_of:
+            raise ValueError(
+                f"--eval-end ({eval_end}) must be after --as-of ({as_of})"
+            )
+    if all_listed:
+        return universe.all_tickers()
+    if as_of is not None and eval_end is not None:
+        return universe.members_during(as_of + timedelta(days=1), eval_end)
+    return universe.members_from(today if today is not None else wib_today())
+
+
+def _cli_date(parser, flag: str, text: str | None):
+    if text is None:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        parser.error(f"{flag} must be a date such as 2025-06-12, got {text!r}")
+
+
+def main(argv: list[str] | None = None) -> int:
     import argparse
 
+    global FEATURES_PATH
+
     parser = argparse.ArgumentParser(description="Train XGBoost (+LGBM blend) models")
-    parser.add_argument("--ticker", type=str, default=None)
+    parser.add_argument("--ticker", type=str, default=None,
+                        help="Train one ticker; any ticker in securities.csv, "
+                             "member or not")
+    parser.add_argument("--all-listed", action="store_true",
+                        help="Train every ticker ever listed in securities.csv, "
+                             "ex-members included (default: current and announced "
+                             "members)")
     parser.add_argument("--tune", action="store_true")
     parser.add_argument("--features", type=str, default=FEATURES_PATH)
     parser.add_argument("--parallel", action="store_true",
@@ -879,6 +994,10 @@ if __name__ == "__main__":
                         help="Train only on rows at or before this date, so the "
                              "resulting models never see the evaluation window "
                              "(default: the full history)")
+    parser.add_argument("--eval-end", metavar="YYYY-MM-DD", default=None,
+                        help="With --as-of: train everyone who was an index member "
+                             "during the evaluation window (the day after --as-of "
+                             "through this date), ex-members included")
     parser.add_argument("--model-root", metavar="DIR", default=None,
                         help="Write this run's model index beside a fleet in DIR "
                              "instead of mlruns/1/models. Requires --experiment; "
@@ -887,7 +1006,26 @@ if __name__ == "__main__":
                         help="Log this run's models to the MLflow experiment NAME "
                              "(created with the fleet directory as its artifact "
                              "location). Requires --model-root")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    # The selection is validated before anything with a side effect (the fleet
+    # root, the MLflow experiment) is touched, so a bad flag leaves no trace.
+    as_of_date = _cli_date(parser, "--as-of", args.as_of)
+    eval_end_date = _cli_date(parser, "--eval-end", args.eval_end)
+    try:
+        tickers = resolve_tickers(
+            get_universe(), ticker=args.ticker, all_listed=args.all_listed,
+            as_of=as_of_date, eval_end=eval_end_date,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.as_of is not None and args.eval_end is None and not (
+            args.ticker or args.all_listed):
+        logger.info(
+            "--as-of without --eval-end: training the default selection "
+            "(current and announced members); pass --eval-end to train everyone "
+            "who was a member during the evaluation window",
+        )
 
     # The fleet root first: it decides where the index is written and which
     # experiment the workers log to.  A half-specified fleet is refused rather
@@ -898,7 +1036,6 @@ if __name__ == "__main__":
         parser.error(str(exc))
 
     FEATURES_PATH = args.features
-    tickers = [args.ticker] if args.ticker else TICKERS
     if args.tune:
         tickers = tickers[:TRAINING_CONFIG["tune_top_n_tickers"]]
 
@@ -917,7 +1054,7 @@ if __name__ == "__main__":
     # process make its own selection.  The cutoff applies here too (Task 3.3).
     try:
         feature_columns = select_global_feature_schema(
-            FEATURES_PATH, use_shap=use_shap, as_of=args.as_of
+            FEATURES_PATH, use_shap=use_shap, as_of=args.as_of, tickers=tickers
         )
     except ValueError as exc:
         parser.error(str(exc))
@@ -960,7 +1097,7 @@ if __name__ == "__main__":
                 len(missing), model_dir(), ", ".join(sorted(missing)[:5]),
                 f", and {len(missing) - 5} more" if len(missing) > 5 else "",
             )
-            raise SystemExit(1)
+            return 1
 
     # F10 — the index's single writer, in the parent, once, after every ticker
     # has been trained and logged.  No worker writes it: a worker returns its
@@ -968,3 +1105,8 @@ if __name__ == "__main__":
     # is refused inside write_model_index rather than written, so a CI-mode run
     # (which logs no model at all) cannot empty an index predictions depend on.
     write_model_index(entries)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

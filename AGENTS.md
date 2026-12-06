@@ -96,6 +96,14 @@ Python 3.11, local venv at `venv/`.
   `start.bat` calls `python src/train.py` with no `--features`, so it retrains on
   the older parquet. Pass `--features data/processed/features.csv`, which is what
   CI does.
+- **Which tickers a retrain covers.** `python src/train.py` trains `members_from(today)` — the
+  current members plus those already announced. `--all-listed` trains every ticker in
+  `securities.csv`, ex-members included; `--as-of D --eval-end E` trains everyone who was a member
+  during the evaluation window (`members_during(D + 1 day, E)`); `--ticker X` takes any listed
+  ticker. `--as-of` alone keeps the default selection, and `--eval-end` without `--as-of` is
+  refused (exit 2). Only the shared SHAP schema pools member-dated rows of those tickers; each
+  model still trains on its own full history up to `--as-of`, and a ticker under `min_rows` is
+  skipped with a warning naming it and its row count.
 - **Model selection is single-path and raises.** `mlruns/1/models/model_index.json` maps all
   45 tickers. Selection goes through `src/model_store.py`: an unmapped ticker raises
   `ModelNotFound`, which the API surfaces as a 404 and a startup `warning` names the remedy. The
