@@ -1717,6 +1717,9 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
     _stub_batch_io(monkeypatch)
     response = client.post("/predict/batch", json={"tickers": [unmapped]})
 
+    # Since the dynamic universe this pins the *membership* refusal (a ticker that
+    # was never an LQ45 member, 404 naming it); the ModelNotFound path for a
+    # current member is pinned in tests/test_serve_universe.py.
     # Exact, not tolerant: the handler is deterministic here, so 404 is the only
     # correct status for a client error and 502 belongs to Failure 2 alone.
     assert response.status_code == 404, response.text

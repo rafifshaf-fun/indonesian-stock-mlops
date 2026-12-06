@@ -1244,11 +1244,12 @@ def cache_status():
     total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
     conn.close()
     n_members = len(get_universe().current_members())
+    percent = cached_count * 100 // n_members if n_members else 0
     return {
         "cached_today": cached_count,
         "total_cached": total,
         "total_tickers": n_members,
-        "coverage": f"{cached_count}/{n_members} ({cached_count*100//n_members}%)",
+        "coverage": f"{cached_count}/{n_members} ({percent}%)",
     }
 
 @app.post("/predict", response_model=PredictResponse)
@@ -1503,6 +1504,12 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
                 status_code=502,
                 detail=f"Prediction failed for {ticker}: {e}",
             ) from e
+
+    # Refuse the whole batch before any task starts: gather would otherwise let
+    # servable siblings reach yf.download before the refused item raised.  The
+    # 404 names the first refused ticker in request order.
+    for ticker in request.tickers:
+        _require_servable(ticker)
 
     tasks = [predict_single(t) for t in request.tickers]
     results = await asyncio.gather(*tasks, return_exceptions=False)

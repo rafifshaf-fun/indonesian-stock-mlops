@@ -182,8 +182,55 @@ def test_batch_with_an_ex_member_returns_404_naming_it(world):
     r = world.client.post("/predict/batch", json={"tickers": ["B.JK", "A.JK"]})
     assert r.status_code == 404
     assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
-    # B.JK is a member and is fetched; the refused ticker costs no network call.
-    assert ("A.JK",) not in world.downloads
+    # A servable ticker listed before the refused one: the batch is refused up
+    # front, so nothing at all reaches the network.
+    assert world.downloads == []
+
+
+def test_batch_names_the_first_refused_ticker_in_request_order(world):
+    r = world.client.post(
+        "/predict/batch", json={"tickers": ["B.JK", "W.JK", "A.JK"]}
+    )
+    assert r.status_code == 404
+    assert _detail(r) == UNKNOWN_DETAIL.format(t="W.JK")
+    assert world.downloads == []
+
+
+def test_batch_with_a_member_lacking_a_model_returns_the_no_model_404(
+    world, monkeypatch
+):
+    import numpy as np
+    import pandas as pd
+
+    async def inline(fn, *args, **kwargs):
+        return fn(*args, **kwargs)
+
+    price = np.arange(60.0) + 100.0
+    frame = pd.DataFrame(
+        {"Open": price, "High": price + 0.5, "Low": price - 0.5, "Close": price,
+         "Volume": np.full(60, 1_000_000.0)},
+        index=pd.bdate_range("2024-01-01", periods=60),
+    )
+    monkeypatch.setattr(serve.asyncio, "to_thread", inline)
+    monkeypatch.setattr(serve.yf, "download", lambda *a, **k: frame.copy())
+    monkeypatch.setattr(serve, "get_fundamentals", lambda t: ({}, True, None))
+    monkeypatch.setattr(
+        serve, "build_inference_features",
+        lambda df, ticker, fundamentals: pd.DataFrame([{"rsi": 0.5}]),
+    )
+    r = world.client.post("/predict/batch", json={"tickers": ["B.JK"]})
+    assert r.status_code == 404
+    assert _detail(r) == NO_MODEL_DETAIL.format(t="B.JK")
+
+
+def test_cache_coverage_with_no_current_members_does_not_divide_by_zero(
+    world, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "empty.db"))
+    world.clock.today = date(2025, 1, 1)
+    status = world.client.get("/cache").json()
+    assert status["total_tickers"] == 0
+    assert status["coverage"] == "0/0 (0%)"
 
 
 def test_cache_coverage_is_over_current_members(world, tmp_path, monkeypatch):
