@@ -268,6 +268,8 @@ def test_tune_slices_the_selected_list(cli, monkeypatch):
     ["--as-of", "2025-07-15", "--eval-end", "2025-07-01"],
     ["--as-of", "2025-06-12", "--eval-end", "not-a-date"],
     ["--ticker", "NOPE.JK"],
+    ["--ticker", "X.JK", "--eval-end", "2025-07-15"],
+    ["--ticker", "X.JK", "--as-of", "2025-07-15", "--eval-end", "2025-07-01"],
 ])
 def test_bad_selection_is_refused_with_exit_code_2(cli, argv):
     with pytest.raises(SystemExit) as exc:
@@ -386,3 +388,27 @@ def test_parallel_worker_skips_a_short_ticker_with_the_same_warning(
         result = train._train_one(("NEW.JK", False, "f.csv", ["feat_000"], None))
     assert result == ("NEW.JK", True, None)
     assert "NEW.JK" in caplog.text and "12 rows" in caplog.text
+
+
+
+def test_the_done_line_counts_only_tickers_that_logged_a_model(cli, monkeypatch, caplog):
+    """A skipped ticker (too few rows) returns ``ok`` with no folder; it was not trained."""
+    import joblib
+
+    outcomes = {"X.JK": ("X.JK", True, "f"), "Y.JK": ("Y.JK", True, None),
+                "Z.JK": ("Z.JK", False, None)}
+    monkeypatch.setattr(cli.train, "_train_one", lambda task: outcomes[task[0]])
+    monkeypatch.setattr(cli.train, "IS_CI", False)
+
+    class SerialParallel:
+        def __init__(self, *a, **k):
+            pass
+
+        def __call__(self, calls):
+            return [fn(*args, **kwargs) for fn, args, kwargs in calls]
+
+    monkeypatch.setattr(joblib, "Parallel", SerialParallel)
+    with caplog.at_level(logging.INFO, logger="train"):
+        cli("--parallel")
+    done = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Done:")]
+    assert done == ["Done: 1/3 tickers trained; not trained (skipped or failed): Y.JK, Z.JK"]

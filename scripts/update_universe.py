@@ -3,7 +3,10 @@
 
 Run it when IDX *announces* a change (about a week before it takes effect), so
 the retrain finishes before the change does and a new member never sits at "no
-model".  Serving switches on the effective day by itself, with no restart.
+model".  Serving switches membership on the effective day by itself: a running
+API re-reads ``data/universe/`` when the files change, so no restart is needed
+for that.  A new entrant's *model* is served only after the follow-up retrain,
+index rebuild and ``--force-recreate api``.
 
 It closes each leaving spell on the trading day before ``--effective``, opens a
 spell for each arrival on ``--effective``, adds unseen tickers to
@@ -19,7 +22,10 @@ Usage:
         --source "<ref>" --no-change
 
 Exit codes: 0 written, 2 bad arguments (nothing written), 3 validation failed
-(nothing written).
+(nothing written), 4 a rename into place failed part-way (for example a file held
+open by Excel on Windows): the files already replaced and those not replaced are
+printed, the universe is left inconsistent, and ``git checkout -- data/universe/``
+restores it before re-running.
 """
 from __future__ import annotations
 
@@ -248,8 +254,22 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: the change does not validate, nothing was written: {exc}",
                   file=sys.stderr)
             return 3
-        for name in _FILES:
-            os.replace(tmp_dir / name, root / name)
+        replaced: list[str] = []
+        try:
+            for name in _FILES:
+                os.replace(tmp_dir / name, root / name)
+                replaced.append(name)
+        except OSError as exc:
+            missed = [name for name in _FILES if name not in replaced]
+            print(f"error: could not replace {missed[0]} in {root}: {exc}", file=sys.stderr)
+            print(f"replaced: {', '.join(replaced) or '(none)'}", file=sys.stderr)
+            print(f"not replaced: {', '.join(missed)}", file=sys.stderr)
+            print("The universe files are now inconsistent and every entry point will "
+                  "fail at import. Close whatever holds the file, restore with",
+                  file=sys.stderr)
+            print("  git checkout -- data/universe/", file=sys.stderr)
+            print("and run this command again.", file=sys.stderr)
+            return 4
 
     if root.resolve() == (_REPO_ROOT / DEFAULT_ROOT).resolve():
         reset_universe_cache()
@@ -260,8 +280,9 @@ def main(argv: list[str] | None = None) -> int:
     print("Next steps:")
     for command in FOLLOW_UP:
         print(f"  {command}")
-    print("Serving switches to the new members on the effective day; "
-          "the API needs no restart for that.")
+    print("Serving switches membership on the effective day without a restart "
+          "(a running API re-reads data/universe/ when it changes); a new entrant's "
+          "model is served once the commands above have run.")
     return 0
 
 

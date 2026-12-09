@@ -789,6 +789,17 @@ def _index_entries_from_results(results) -> dict[str, str]:
     }
 
 
+def _log_done(tickers, entries: dict[str, str]) -> None:
+    """One summary line counting only tickers that logged a model.
+
+    ``train`` returns ``None`` -- not an exception -- for a ticker it skips (too
+    few rows, a single class), so "ran without raising" over-counts.
+    """
+    missed = [t for t in tickers if t not in entries]
+    logger.info("Done: %d/%d tickers trained%s", len(entries), len(tickers),
+                f"; not trained (skipped or failed): {', '.join(missed)}" if missed else "")
+
+
 def _train_sequentially(tickers, *, tune: bool, feature_columns: list[str] | None,
                         use_shap: bool, expand_cv: bool, blend_lgbm: bool,
                         as_of=None) -> dict[str, str]:
@@ -941,12 +952,8 @@ def resolve_tickers(universe, *, ticker=None, all_listed=False, as_of=None,
         ValueError: ``ticker`` is not a listed ticker, ``eval_end`` is given
             without ``as_of``, or ``eval_end`` is not after ``as_of``.
     """
-    if ticker is not None:
-        if ticker not in universe.all_tickers():
-            raise ValueError(
-                f"--ticker {ticker!r} is not in the universe's securities.csv"
-            )
-        return [ticker]
+    # The window checks come first, so ``--ticker`` cannot carry a malformed
+    # window past them.
     if eval_end is not None and as_of is None:
         raise ValueError("--eval-end only applies with --as-of")
     if as_of is not None and eval_end is not None:
@@ -954,6 +961,12 @@ def resolve_tickers(universe, *, ticker=None, all_listed=False, as_of=None,
             raise ValueError(
                 f"--eval-end ({eval_end}) must be after --as-of ({as_of})"
             )
+    if ticker is not None:
+        if ticker not in universe.all_tickers():
+            raise ValueError(
+                f"--ticker {ticker!r} is not in the universe's securities.csv"
+            )
+        return [ticker]
     if all_listed:
         return universe.all_tickers()
     if as_of is not None and eval_end is not None:
@@ -1070,9 +1083,13 @@ def main(argv: list[str] | None = None) -> int:
             (t, args.tune, FEATURES_PATH, feature_columns, args.as_of) for t in tickers
         ]
         results = Parallel(n_jobs=-1, backend="loky")(delayed(_train_one)(t) for t in tasks)
-        ok = sum(1 for _, s, _ in results if s)
-        logger.info("Done: %d/%d tickers trained", ok, len(tickers))
         entries = _index_entries_from_results(results)
+        if IS_CI:
+            ok = sum(1 for _, s, _ in results if s)
+            logger.info("Done: %d/%d tickers ran without error (CI mode logs no models)",
+                        ok, len(tickers))
+        else:
+            _log_done(tickers, entries)
     else:
         # Contained per ticker, like the parallel path: one ticker's exception
         # must not abort the loop and skip the index write below.
@@ -1081,6 +1098,8 @@ def main(argv: list[str] | None = None) -> int:
             use_shap=use_shap, expand_cv=expand_cv, blend_lgbm=blend,
             as_of=args.as_of,
         )
+        if not IS_CI:
+            _log_done(tickers, entries)
 
     # The index and the fleet must be the same directory.  Checking before the
     # write means a misconfigured fleet root leaves the previous index intact

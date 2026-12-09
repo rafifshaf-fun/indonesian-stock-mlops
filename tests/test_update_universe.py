@@ -160,3 +160,35 @@ def test_crlf_and_bom_files_keep_their_format(root):
         raw = (root / name).read_bytes()
         assert raw.startswith(b"\xef\xbb\xbf")
         assert raw.count(b"\n") == raw.count(b"\r\n")
+
+
+@pytest.mark.parametrize("failing_call", [2, 3])
+def test_a_replace_that_fails_midway_names_the_files_and_exits_4(
+        root, capsys, monkeypatch, failing_call):
+    """A file held open (Excel on Windows) makes ``os.replace`` raise part-way.
+
+    The files already replaced and the ones that were not must be named, with
+    the recovery command, because a half-applied review leaves universe files
+    that fail validation and every entry point then dies at ``import config``.
+    """
+    import os
+
+    real_replace = os.replace
+    attempted = []
+
+    def flaky(src, dst):
+        attempted.append(Path(dst).name)
+        if len(attempted) == failing_call:
+            raise PermissionError(13, "The process cannot access the file", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(update_universe.os, "replace", flaky)
+    assert run(root, "--no-change") == 4
+    err = capsys.readouterr().err
+    replaced, not_replaced = FILES[:failing_call - 1], FILES[failing_call - 1:]
+    replaced_line = next(line for line in err.splitlines() if line.startswith("replaced:"))
+    missed_line = next(line for line in err.splitlines() if line.startswith("not replaced:"))
+    assert all(name in replaced_line for name in replaced)
+    assert all(name in missed_line for name in not_replaced)
+    assert not any(name in replaced_line for name in not_replaced)
+    assert "git checkout -- data/universe/" in err
