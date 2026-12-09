@@ -162,6 +162,50 @@ def test_crlf_and_bom_files_keep_their_format(root):
         assert raw.count(b"\n") == raw.count(b"\r\n")
 
 
+def test_a_file_held_open_briefly_is_retried_and_the_update_completes(
+        root, monkeypatch):
+    """A running API reloading the universe holds a CSV open for about a millisecond.
+
+    On Windows ``os.replace`` refuses to rename over an open file, so a reload that
+    lands between the three replaces made the update stop half-applied (exit 4) —
+    10 of 25 runs with four concurrent readers.  A short lock must be waited out.
+    """
+    import os
+
+    real_replace = os.replace
+    refusals = {"lq45_reviews.csv": 3}
+
+    def briefly_locked(src, dst):
+        name = Path(dst).name
+        if refusals.get(name, 0) > 0:
+            refusals[name] -= 1
+            raise PermissionError(13, "Access is denied", str(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(update_universe.os, "replace", briefly_locked)
+    monkeypatch.setattr(update_universe, "_REPLACE_RETRY_DELAY", 0)
+
+    assert run(root, "--no-change") == 0
+    assert refusals["lq45_reviews.csv"] == 0
+    assert Universe.load(root, index_size=45)  # the three files agree again
+
+
+def test_a_first_replace_that_fails_says_nothing_was_written(root, capsys, monkeypatch):
+    """With no file replaced the universe is untouched; the message must not say otherwise."""
+    def refused(src, dst):
+        raise PermissionError(13, "Access is denied", str(dst))
+
+    before = {name: (root / name).read_bytes() for name in FILES}
+    monkeypatch.setattr(update_universe.os, "replace", refused)
+    monkeypatch.setattr(update_universe, "_REPLACE_RETRY_DELAY", 0)
+
+    assert run(root, "--no-change") == 4
+    err = capsys.readouterr().err
+    assert "nothing was written" in err
+    assert "inconsistent" not in err
+    assert {name: (root / name).read_bytes() for name in FILES} == before
+
+
 @pytest.mark.parametrize("failing_call", [2, 3])
 def test_a_replace_that_fails_midway_names_the_files_and_exits_4(
         root, capsys, monkeypatch, failing_call):
@@ -174,16 +218,19 @@ def test_a_replace_that_fails_midway_names_the_files_and_exits_4(
     import os
 
     real_replace = os.replace
-    attempted = []
+    held = FILES[failing_call - 1]
+    attempts = []
 
     def flaky(src, dst):
-        attempted.append(Path(dst).name)
-        if len(attempted) == failing_call:
+        attempts.append(Path(dst).name)
+        if Path(dst).name == held:  # held open for good: every retry fails
             raise PermissionError(13, "The process cannot access the file", str(dst))
         return real_replace(src, dst)
 
     monkeypatch.setattr(update_universe.os, "replace", flaky)
+    monkeypatch.setattr(update_universe, "_REPLACE_RETRY_DELAY", 0)
     assert run(root, "--no-change") == 4
+    assert attempts.count(held) == update_universe._REPLACE_ATTEMPTS
     err = capsys.readouterr().err
     replaced, not_replaced = FILES[:failing_call - 1], FILES[failing_call - 1:]
     replaced_line = next(line for line in err.splitlines() if line.startswith("replaced:"))

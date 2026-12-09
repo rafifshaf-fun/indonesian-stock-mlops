@@ -35,6 +35,7 @@ import io
 import os
 import sys
 import tempfile
+import time
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -47,6 +48,26 @@ from universe import (  # noqa: E402
 )
 
 _FILES = ("securities.csv", "lq45_membership.csv", "lq45_reviews.csv")
+
+# A running API re-reads data/universe/ when the files change, and on Windows
+# os.replace cannot rename over a file another process holds open — a reload
+# landing between two replaces used to stop the update half-applied.  A read
+# holds a file for about a millisecond, so a one-second budget waits it out
+# while a file held for good (open in Excel) still fails with exit 4.
+_REPLACE_ATTEMPTS = 20
+_REPLACE_RETRY_DELAY = 0.05
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """``os.replace``, retried while the destination is briefly held open."""
+    for attempt in range(1, _REPLACE_ATTEMPTS + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == _REPLACE_ATTEMPTS:
+                raise
+            time.sleep(_REPLACE_RETRY_DELAY)
 
 FOLLOW_UP = (
     "python src/ingest.py",
@@ -257,18 +278,24 @@ def main(argv: list[str] | None = None) -> int:
         replaced: list[str] = []
         try:
             for name in _FILES:
-                os.replace(tmp_dir / name, root / name)
+                _replace_with_retry(tmp_dir / name, root / name)
                 replaced.append(name)
         except OSError as exc:
             missed = [name for name in _FILES if name not in replaced]
             print(f"error: could not replace {missed[0]} in {root}: {exc}", file=sys.stderr)
             print(f"replaced: {', '.join(replaced) or '(none)'}", file=sys.stderr)
             print(f"not replaced: {', '.join(missed)}", file=sys.stderr)
-            print("The universe files are now inconsistent and every entry point will "
-                  "fail at import. Close whatever holds the file, restore with",
-                  file=sys.stderr)
+            if not replaced:
+                print("No universe file was changed, so nothing was written. Close "
+                      "whatever holds the file and run this command again.",
+                      file=sys.stderr)
+                return 4
+            print("The universe files may now disagree with each other; if they do, "
+                  "every entry point fails at import. Close whatever holds the file, "
+                  "restore with", file=sys.stderr)
             print("  git checkout -- data/universe/", file=sys.stderr)
-            print("and run this command again.", file=sys.stderr)
+            print("and run this command again (that also discards any earlier "
+                  "uncommitted change to data/universe/).", file=sys.stderr)
             return 4
 
     if root.resolve() == (_REPO_ROOT / DEFAULT_ROOT).resolve():
