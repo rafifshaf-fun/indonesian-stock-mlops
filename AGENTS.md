@@ -17,6 +17,14 @@ Python 3.11, local venv at `venv/`.
 - Full stack: `docker compose up -d`, then `python cli.py status`.
 - API only, no Docker (faster dev loop): `python src/serve.py`.
 - CLI entry point: `python cli.py {predict,backtest,sentiment,train,serve,status,list}`.
+- Today's signals in one step: `daily_signals.bat` (or `python scripts/daily_signals.py
+  [TICKERS] [--skip-ingest]`). It starts Docker Desktop if the engine is down, runs ingest on
+  the host, deletes today's rows from `data/prediction_cache.db`, recreates the `api` container
+  (it reads `stocks.csv` once per process and, with `restart: always`, pre-builds rows from old
+  prices when Docker starts), predicts every current member and writes
+  `data/signals/signals-<WIB stamp>.csv` (gitignored). Exit 0 all predicted, 1 Docker/API never
+  came up, 2 some ticker failed. Run it after the 15:50 WIB close or before the open; in session
+  it warns that the last bar is unfinished.
 - Daily pipeline: `python src/ingest.py` → `python scripts/ci_features.py`
   → `python scripts/seed_metrics.py`.
 - Weekly retrain: the daily steps, then
