@@ -254,3 +254,65 @@ def test_latest_effective_is_the_last_review_rows_effective_date(tmp_path):
 def test_latest_effective_counts_a_review_that_changed_nothing(tmp_path):
     reviews = REVIEWS + [("2026-02-02", "2026-01-26", "IDX-3", "")]
     assert make_universe(tmp_path, reviews=reviews).latest_effective() == d("2026-02-02")
+
+
+# ── A running process sees edits to data/universe/ (I1) ─────────────────────
+
+@pytest.fixture
+def live_root(monkeypatch, tmp_path):
+    """``get_universe`` pointed at a synthetic root, its process cache cleared."""
+    make_universe(tmp_path)
+    monkeypatch.setattr(universe, "DEFAULT_ROOT", tmp_path)
+    monkeypatch.setattr(universe, "INDEX_SIZE", 3)
+    universe.reset_universe_cache()
+    yield tmp_path
+    universe.reset_universe_cache()
+
+
+def test_get_universe_reloads_after_a_file_changes_on_disk(live_root):
+    first = universe.get_universe()
+    assert first.latest_effective() == d("2026-01-12")
+    # An operator records a review that changed nothing, as update_universe does.
+    make_universe(live_root, reviews=REVIEWS + [("2026-01-19", "2026-01-12", "IDX-3", "")])
+    second = universe.get_universe()
+    assert second is not first
+    assert second.latest_effective() == d("2026-01-19")
+    assert universe.get_universe() is second          # unchanged files: no reload
+
+
+def test_a_bad_edit_keeps_the_previous_universe_and_logs_one_error(live_root, caplog):
+    import logging
+    first = universe.get_universe()
+    (live_root / "lq45_membership.csv").write_text("ticker,start,end,source\n")
+    with caplog.at_level(logging.ERROR, logger="universe"):
+        assert universe.get_universe() is first
+        assert universe.get_universe() is first
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errors) == 1, [r.getMessage() for r in errors]
+    assert "lq45_membership.csv" in errors[0].getMessage()
+    assert "previous" in errors[0].getMessage()
+    # Repairing the file is picked up on the next call.
+    make_universe(live_root, reviews=REVIEWS + [("2026-01-19", "2026-01-12", "IDX-3", "")])
+    repaired = universe.get_universe()
+    assert repaired is not first and repaired.latest_effective() == d("2026-01-19")
+
+
+def test_a_missing_file_on_first_load_still_raises(monkeypatch, tmp_path):
+    monkeypatch.setattr(universe, "DEFAULT_ROOT", tmp_path)
+    universe.reset_universe_cache()
+    try:
+        with pytest.raises(UniverseError):
+            universe.get_universe()
+    finally:
+        universe.reset_universe_cache()
+
+
+# ── members_during snaps a non-trading start forward (M6) ────────────────────
+
+def test_members_during_a_weekend_start_excludes_the_previous_fridays_leaver(tmp_path):
+    u = make_universe(tmp_path)
+    # A's last member day is Friday 2026-01-09; a window opening on Saturday
+    # 2026-01-10 begins with Monday's session, when A is no longer a member.
+    assert u.members_during(d("2026-01-10"), d("2026-01-13")) == ["B.JK", "C.JK", "D.JK"]
+    # A window that ends on a weekend still reaches back to Friday's members.
+    assert u.members_during(d("2026-01-08"), d("2026-01-10")) == ["A.JK", "B.JK", "C.JK"]

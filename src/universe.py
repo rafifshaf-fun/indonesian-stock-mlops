@@ -24,7 +24,9 @@ from __future__ import annotations
 
 import bisect
 import logging
+import os
 import re
+import threading
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -303,7 +305,16 @@ class Universe:
         return sorted(set(self.members_on(d)) | later)
 
     def members_during(self, start: date, end: date) -> list[str]:
-        start = _on_or_before(start)
+        """Everyone who was a member on at least one trading day in ``start..end``.
+
+        A non-trading ``start`` snaps *forward* to the next session (the window
+        opens there); snapping it back would pull in the previous session's
+        members, e.g. a stock whose last member day was the Friday before a
+        Saturday start.  ``end`` is compared as given, which is the same as
+        snapping it back.
+        """
+        if not is_trading_day(start):
+            start = _next_trading_day(start)
         return sorted({s.ticker for s in self._spells
                        if s.start <= end and (s.end is None or s.end >= start)})
 
@@ -355,15 +366,63 @@ class Universe:
 
 
 _CACHED: Universe | None = None
+_CACHED_KEY: tuple | None = None    # file signature _CACHED was loaded from
+_FAILED_KEY: tuple | None = None    # file signature whose reload failed (logged once)
+_LOCK = threading.Lock()
+
+
+def _resolved_root() -> Path:
+    root = Path(DEFAULT_ROOT)
+    return root if root.is_absolute() else _REPO_ROOT / root
+
+
+def _signature(root: Path) -> tuple:
+    """``(root, (mtime_ns, size) per file)``: one ``os.stat`` per file, cheap per call."""
+    sig: list = [str(root)]
+    for name in (_SECURITIES, _MEMBERSHIP, _REVIEWS):
+        try:
+            st = os.stat(root / name)
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
 
 
 def get_universe() -> Universe:
-    global _CACHED
-    if _CACHED is None:
-        _CACHED = Universe.load(DEFAULT_ROOT, index_size=INDEX_SIZE)
-    return _CACHED
+    """The process's universe, reloaded whenever a file under ``data/universe/`` changes.
+
+    Each call stats the three CSVs; a changed modification time or size triggers
+    a reload, so a long-running process (the API) sees an edit made by
+    ``scripts/update_universe.py`` without a restart.  If the edited files do not
+    validate, the universe loaded before the edit keeps being served and the
+    failure is logged at ``error`` once for that edit (not once per call).  The
+    very first load has nothing to fall back on, so it raises ``UniverseError``.
+    """
+    global _CACHED, _CACHED_KEY, _FAILED_KEY
+    root = _resolved_root()
+    key = _signature(root)
+    with _LOCK:
+        if _CACHED is not None and key in (_CACHED_KEY, _FAILED_KEY):
+            return _CACHED
+        if _CACHED is None:
+            _CACHED = Universe.load(root, index_size=INDEX_SIZE)
+            _CACHED_KEY, _FAILED_KEY = key, None
+            return _CACHED
+        try:
+            fresh = Universe.load(root, index_size=INDEX_SIZE)
+        except UniverseError as exc:
+            _FAILED_KEY = key
+            LOGGER.error(
+                "%s changed but no longer validates, so the previous universe "
+                "(loaded before the change) is still being served: %s", root, exc,
+            )
+            return _CACHED
+        _CACHED, _CACHED_KEY, _FAILED_KEY = fresh, key, None
+        LOGGER.info("Reloaded the LQ45 universe after a change to %s", root)
+        return _CACHED
 
 
 def reset_universe_cache() -> None:
-    global _CACHED
-    _CACHED = None
+    global _CACHED, _CACHED_KEY, _FAILED_KEY
+    with _LOCK:
+        _CACHED, _CACHED_KEY, _FAILED_KEY = None, None, None
