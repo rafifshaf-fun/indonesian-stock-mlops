@@ -109,19 +109,26 @@ Python 3.11, local venv at `venv/`.
   refused (exit 2). Only the shared SHAP schema pools member-dated rows of those tickers; each
   model still trains on its own full history up to `--as-of`, and a ticker under `min_rows` is
   skipped with a warning naming it and its row count.
-- **Model selection is single-path and raises.** `mlruns/1/models/model_index.json` maps all
-  45 tickers. Selection goes through `src/model_store.py`: an unmapped ticker raises
+- **Model selection is single-path and raises.** `mlruns/1/models/model_index.json` maps the 81
+  ever-listed tickers that have data (the last full `--all-listed` retrain trained those; WSKT and SRIL
+  have no Yahoo data and are unmapped), and every one of the 45 current members resolves. Selection goes through `src/model_store.py`: an unmapped ticker raises
   `ModelNotFound`, which the API surfaces as a 404 and a startup `warning` names the remedy. The
   "first valid model folder" substitute — which silently served another ticker's model — is
   deleted, along with the backtester's reverse-sorted scan that made the API and the backtest
   disagree. Training is the index's single writer; `python scripts/build_model_index.py`
   rebuilds it by hand. An empty or partial index fails loudly by design.
-- **The current signal does not survive IDX costs.** Out-of-sample (holdout fleet trained with
-  `train.py --as-of 2025-06-12` into `mlruns/holdout-2025-06-12/`, evaluated 2025-06-16..2026-06-12)
-  the strategy returns +3.88% at 0 bps slippage and −1.13% at 25 bps, over 1,789 trades.
-  In-sample figures on the same window (+76%, 98% win rate) are memorisation and must never be
-  quoted as an edge. See `docs/measurement-2026-10-13.md`. Any model change is judged by the
-  holdout path, not by `src/backtest.py` against the production fleet.
+- **The current signal does not survive IDX costs.** Latest measurement, point-in-time
+  (holdout fleet trained with `train.py --as-of 2025-06-12 --eval-end 2026-06-12` into
+  `mlruns/holdout-2025-06-12-pit/`, 57 tickers that were LQ45 members at some point in
+  2025-06-16..2026-06-12, each evaluated on its member days): +3.51% at 0 bps slippage and −0.73% at
+  25 bps (member-day-weighted; unweighted +2.79% / −0.87%), Sharpe 0.49 / −0.16, over 1,657 trades.
+  It is **not a controlled comparison** with the earlier figures: universe (45 fixed vs 57
+  point-in-time), cross-stock feature definition and SHAP schema all differ. See
+  `docs/measurement-2026-11-23-point-in-time.md`. History: the 2026-10-13 run (45 fixed tickers,
+  holdout `mlruns/holdout-2025-06-12/`) gave +3.88% at 0 bps and −1.13% at 25 bps over 1,789 trades
+  (`docs/measurement-2026-10-13.md`). In-sample figures on the same window (+76%, 98% win rate) are
+  memorisation and must never be quoted as an edge. Any model change is judged by the holdout
+  path, not by `src/backtest.py` against the production fleet.
 - Each model carries a `feature_schema.json` beside its `MLmodel`
   (`mlruns/1/models/<model_id>/artifacts/`), written by training and enforced at load through
   `features.schema.align_to_schema`. A model whose schema names a column the serving builder
@@ -144,7 +151,8 @@ Python 3.11, local venv at `venv/`.
   above the map and replace the map; do not widen it.
 - Rebuilding the index is mandatory after every retrain, and the API loads it
   once at startup — restart the container (`--force-recreate api`) to pick it up.
-- Training all 45 tickers takes ~15-20 min with `--parallel`. `--tune` covers only
+- Training the full ever-listed fleet (83 tickers, `--all-listed`; 81 train) took about 19 min with
+  `--parallel`, and the 57-ticker holdout fleet about 15 min. `--tune` covers only
   the top-10 tickers and is far slower.
 - `--no-shap`, `--no-expand-cv` and `--no-blend` are silently ignored when
   `--parallel` is used: the parallel branch forwards only ticker, `--tune` and

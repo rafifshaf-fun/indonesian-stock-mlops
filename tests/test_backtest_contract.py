@@ -204,7 +204,6 @@ def test_the_evaluation_frame_is_the_full_mode_training_artefact(evaluation_fram
     assert "vp_poc" in parquet_only
 
 
-@pytest.mark.xfail(strict=True, reason="Task 12: the full-mode rebuild adds the 14 window members the frame lacks")
 def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
     """The frame is the window's rows, for every stock the window measures.
 
