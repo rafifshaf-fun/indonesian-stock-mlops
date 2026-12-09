@@ -7,7 +7,7 @@ Usage:
     python predict.py BBCA.JK BBRI.JK TLKM.JK          # Multiple tickers
     python predict.py --list                           # List all tickers
     python predict.py BBCA.JK --json                   # JSON output (for scripts)
-    python predict.py --all                            # All 45 tickers
+    python predict.py --all                            # All current LQ45 members
 """
 
 import sys, os
@@ -26,7 +26,7 @@ try:
 except ImportError:
     HAS_REQUESTS = False
 
-from config import TICKERS
+from universe import get_universe
 
 API_URL = "http://127.0.0.1:8000"
 
@@ -132,20 +132,20 @@ Examples:
   python predict.py BBCA.JK              Single ticker via API
   python predict.py BBCA.JK BBRI.JK      Multiple tickers
   python predict.py --local BBCA.JK      Use local model (no API server)
-  python predict.py --all                All 45 tickers
+  python predict.py --all                All current LQ45 members
   python predict.py BBCA.JK --json       JSON output
         """
     )
     parser.add_argument("tickers", nargs="*", help="Ticker symbols (e.g. BBCA.JK)")
     parser.add_argument("--local", action="store_true", help="Use local model (no API server)")
     parser.add_argument("--json", action="store_true", help="Output as JSON")
-    parser.add_argument("--all", action="store_true", help="Predict all 45 tickers")
+    parser.add_argument("--all", action="store_true", help="Predict all current LQ45 members")
     parser.add_argument("--timeout", type=int, default=120, help="API timeout in seconds")
 
     args = parser.parse_args()
 
     if args.all:
-        tickers = TICKERS
+        tickers = get_universe().current_members()
     elif args.tickers:
         tickers = args.tickers
     else:

@@ -1,19 +1,18 @@
 import sys, os
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import requests
 import time
 
-# Top 10 most liquid LQ45 stocks
-TICKERS = [
-    "BBCA.JK", "BBRI.JK", "BMRI.JK", "BBNI.JK", "TLKM.JK",
-    "ASII.JK", "UNVR.JK", "ADRO.JK", "ICBP.JK", "SMGR.JK",
-]
+from universe import get_universe
 
-print("Quick Prediction Test - 10 Tickers")
+# Every current LQ45 member (the universe decides; no hardcoded list to go stale).
+tickers = get_universe().current_members()
+
+print(f"Quick Prediction Test - {len(tickers)} Tickers")
 print("=" * 50)
 
-for i, ticker in enumerate(TICKERS):
+for i, ticker in enumerate(tickers):
     try:
         r = requests.post(
             "http://127.0.0.1:8000/predict",
@@ -22,13 +21,13 @@ for i, ticker in enumerate(TICKERS):
         )
         if r.status_code == 200:
             d = r.json()
-            print(f"[{i+1:2d}/10] {ticker}: {d['signal']:4s} ({d['probability_up']*100:5.1f}%)")
+            print(f"[{i+1:2d}/{len(tickers)}] {ticker}: {d['signal']:4s} ({d['probability_up']*100:5.1f}%)")
         else:
-            print(f"[{i+1:2d}/10] {ticker}: FAILED (HTTP {r.status_code})")
+            print(f"[{i+1:2d}/{len(tickers)}] {ticker}: FAILED (HTTP {r.status_code})")
     except Exception as e:
-        print(f"[{i+1:2d}/10] {ticker}: ERROR - {type(e).__name__}")
+        print(f"[{i+1:2d}/{len(tickers)}] {ticker}: ERROR - {type(e).__name__}")
 
-    if i < len(TICKERS) - 1:
+    if i < len(tickers) - 1:
         time.sleep(2)
 
 print("=" * 50)

@@ -6,7 +6,7 @@ Adds as a feature during feature engineering.
 
 Usage:
     python src/news_sentiment.py BBCA.JK          # Single ticker
-    python src/news_sentiment.py --all             # All 45 tickers
+    python src/news_sentiment.py --all             # All current LQ45 members
     python src/news_sentiment.py --test            # Quick test
 
 Requires:
@@ -29,7 +29,8 @@ from datetime import datetime, timedelta
 import json
 from typing import NamedTuple, Optional
 
-from config import TICKERS, CACHE_CONFIG, get_logger
+from config import CACHE_CONFIG, get_logger
+from universe import get_universe
 
 logger = get_logger(__name__)
 
@@ -365,7 +366,7 @@ def get_all_sentiments(tickers: list = None, force_refresh: bool = False,
     """Get sentiment for all tickers.
 
     Args:
-        tickers: List of tickers (default: all TICKERS)
+        tickers: List of tickers (default: current LQ45 members)
         force_refresh: Bypass cache
         rate_limit_delay: Seconds between API calls (NewsAPI free tier: 100/day)
 
@@ -373,7 +374,7 @@ def get_all_sentiments(tickers: list = None, force_refresh: bool = False,
         dict of {ticker: sentiment_data}
     """
     if tickers is None:
-        tickers = TICKERS
+        tickers = get_universe().current_members()
 
     results = {}
     for i, ticker in enumerate(tickers):
@@ -439,7 +440,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="News sentiment analysis for LQ45 stocks")
     parser.add_argument("tickers", nargs="*", help="Ticker symbols or --all")
-    parser.add_argument("--all", action="store_true", help="All 45 tickers")
+    parser.add_argument("--all", action="store_true", help="All current LQ45 members")
     parser.add_argument("--test", action="store_true", help="Quick test on BBCA.JK")
     parser.add_argument("--force", action="store_true", help="Force refresh (bypass cache)")
     args = parser.parse_args()
@@ -447,7 +448,7 @@ if __name__ == "__main__":
     if args.test:
         tickers = ["BBCA.JK"]
     elif args.all:
-        tickers = TICKERS
+        tickers = get_universe().current_members()
     elif args.tickers:
         tickers = args.tickers
     else:

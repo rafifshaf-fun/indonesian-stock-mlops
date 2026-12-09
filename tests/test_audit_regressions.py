@@ -1414,7 +1414,7 @@ SCAN_EXCLUDED_DIRS = frozenset({
 #: and cannot be declared in a requirements file.
 LOCAL_IMPORT_NAMES = frozenset({
     "config", "features", "ingest", "market_calendar", "model_store",
-    "news_sentiment", "serve", "train", "backtest", "universe",
+    "news_sentiment", "serve", "train", "backtest", "universe", "cli",
 })
 
 #: Import name -> the distribution that provides it.  Every entry is a *mapping*

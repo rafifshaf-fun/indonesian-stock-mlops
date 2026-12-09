@@ -77,7 +77,7 @@ if "%user_choice%"=="2" (
 
 if "%user_choice%"=="3" (
     echo === FULL RETRAIN ^(All features^) ===
-    echo This fetches intraday data for 45 tickers ^(~15-20 min^).
+    echo This fetches intraday data for every current member ^(~15-20 min^).
     echo Step 1: Fetching stock data + IHSG...
     python src/ingest.py
 
@@ -147,7 +147,7 @@ if "%user_choice%"=="8" (
     python src/ingest.py || goto FAIL
     echo Step 2: Engineering features ^(CI mode^)...
     python scripts/ci_features.py || goto FAIL
-    echo Step 3: Training 45 models ^(parallel^)...
+    echo Step 3: Training a model per current member ^(parallel^)...
     python src/train.py --parallel
     echo Step 4: Building model index...
     python scripts/build_model_index.py || goto FAIL
