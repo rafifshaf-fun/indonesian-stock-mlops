@@ -172,3 +172,28 @@ def test_the_saved_header_keeps_its_level_names(monkeypatch, csv_path):
     assert lines[0].startswith("Ticker,AAAA.JK")
     assert lines[1].startswith("Price,Open")
     assert list(_read(csv_path).columns.names) == ["Ticker", "Price"]
+
+
+def test_an_extra_field_from_yahoo_is_not_added_to_the_file(monkeypatch, csv_path):
+    """For a suspended ticker Yahoo can answer with an ``Adj Close`` field, all NaN.
+
+    The merge keeps every column it sees, so that field became a column for every
+    date of the file, and the loader's ``dropna`` then removed every row of the
+    ticker (PTPP and WIKA had 0 rows after the 2026-12-10 ingest).  Only the five
+    price fields belong in the file.
+    """
+    fake = FakeDownload({"AAAA.JK": pd.bdate_range("2026-11-20", "2026-11-24")})
+    base = fake.__call__
+
+    def with_adj_close(tickers, **kw):
+        df = base(tickers, **kw)
+        df[("AAAA.JK", "Adj Close")] = float("nan")
+        return df
+
+    monkeypatch.setattr(ingest.yf, "download", with_adj_close)
+
+    ingest.fetch_and_update(["AAAA.JK"], csv_path)
+
+    saved = _read(csv_path)
+    assert sorted(saved["AAAA.JK"].columns) == sorted(FIELDS)
+    assert len(saved["AAAA.JK"].dropna()) == len(saved)

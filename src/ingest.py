@@ -69,6 +69,9 @@ def validate_data(df: pd.DataFrame) -> pd.DataFrame:
             
     return df
 
+PRICE_FIELDS = ("Open", "High", "Low", "Close", "Volume")
+
+
 def _download(tickers: list, start: str, end: str) -> pd.DataFrame:
     """One yfinance download shaped (ticker, field); validated; empty frame if nothing came back."""
     df = yf.download(
@@ -83,6 +86,10 @@ def _download(tickers: list, start: str, end: str) -> pd.DataFrame:
         return df
     if not isinstance(df.columns, pd.MultiIndex) and len(tickers) == 1:
         df.columns = pd.MultiIndex.from_product([[tickers[0]], df.columns])
+    # Only the five price fields belong in the file.  For a suspended ticker Yahoo
+    # can add an all-NaN "Adj Close" even with auto_adjust=True; kept, the merge
+    # made it a column for every date and the loader's dropna removed every row.
+    df = df.loc[:, df.columns.get_level_values(1).isin(PRICE_FIELDS)]
     return validate_data(df)
 
 
