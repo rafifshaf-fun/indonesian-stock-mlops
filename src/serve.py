@@ -13,7 +13,8 @@ from pydantic import BaseModel, Field
 from typing import Any, List, Optional
 import uvicorn
 from prometheus_fastapi_instrumentator import Instrumentator
-from prometheus_client import Counter, Histogram
+from prometheus_client import REGISTRY, Counter, Histogram
+from prometheus_client.core import GaugeMetricFamily
 from ta.utils import dropna
 from datetime import date, timedelta
 import asyncio
@@ -1222,28 +1223,70 @@ def _mark_macro(degraded: list[str], ticker: str, row=None) -> list[str]:
     return degraded
 
 
+def _cache_counts() -> tuple[int, int, int]:
+    """``(tickers cached today, rows stored, current members)`` for ``/cache`` and ``/metrics``.
+
+    Today's *tickers* for the window serving currently uses (R1): one ticker
+    holds one row per (window, schema fingerprint), so a bare COUNT over the
+    table reports a coverage figure no single request path can achieve — after
+    a mid-day retrain that changes a model's columns, the same ticker is two
+    rows and coverage would read ``90/45 (200%)``.  The figure is consumed as
+    "how many of the current members" (the cache panels of
+    monitoring/grafana/dashboards/lq45-prediction-system.json), so it counts
+    distinct tickers, while the row count stays the honest number of what is
+    actually stored.
+    """
+    conn = _get_cache_conn()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT ticker) FROM cache WHERE date = ? AND window = ?",
+            (str(date.today()), CACHE_WINDOW_DEFAULT),
+        ).fetchone()
+        cached_count = row[0] if row else 0
+        total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+    finally:
+        conn.close()
+    return cached_count, total, len(get_universe().current_members())
+
+
+class _CacheCollector:
+    """Exposes the ``/cache`` figures as Prometheus gauges, computed at scrape time.
+
+    Grafana's only datasource is Prometheus, so the dashboard's cache panels read
+    these rather than calling ``/cache``.  Sharing ``_cache_counts`` keeps the two
+    from disagreeing.  A failed read yields no samples and logs a ``warning``: the
+    panels then show "No data", never a fabricated zero.
+    """
+
+    def collect(self):
+        try:
+            cached_today, total, n_members = _cache_counts()
+        except Exception as exc:
+            logger.warning("Cache gauges omitted from this scrape: %s", exc)
+            return
+        yield GaugeMetricFamily(
+            "prediction_cache_tickers_today",
+            "Distinct current-window tickers with a cached prediction today",
+            value=cached_today,
+        )
+        yield GaugeMetricFamily(
+            "prediction_cache_entries", "Rows stored in the prediction cache", value=total
+        )
+        yield GaugeMetricFamily(
+            "lq45_current_members", "Current LQ45 members served by the API", value=n_members
+        )
+
+
+try:
+    REGISTRY.register(_CacheCollector())
+except ValueError:
+    pass  # already registered by an earlier import of this module
+
+
 @app.get("/cache")
 def cache_status():
     """Show prediction cache status."""
-    conn = _get_cache_conn()
-    today = str(date.today())
-    # Today's *tickers* for the window serving currently uses (R1): one ticker
-    # holds one row per (window, schema fingerprint), so a bare COUNT over the
-    # table reports a coverage figure no single request path can achieve — after
-    # a mid-day retrain that changes a model's columns, the same ticker is two
-    # rows and ``coverage`` would read ``90/45 (200%)``.  The figure is consumed
-    # as "how many of the 45 tickers" (see
-    # monitoring/indonesian_stock_dashboard_v3.json), so it counts distinct
-    # tickers, while ``total_cached`` below stays the honest row count of what is
-    # actually stored.
-    row = conn.execute(
-        "SELECT COUNT(DISTINCT ticker) FROM cache WHERE date = ? AND window = ?",
-        (today, CACHE_WINDOW_DEFAULT),
-    ).fetchone()
-    cached_count = row[0] if row else 0
-    total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
-    conn.close()
-    n_members = len(get_universe().current_members())
+    cached_count, total, n_members = _cache_counts()
     percent = cached_count * 100 // n_members if n_members else 0
     return {
         "cached_today": cached_count,

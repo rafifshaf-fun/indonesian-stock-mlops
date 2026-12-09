@@ -313,3 +313,41 @@ def test_prediction_warmup_keeps_its_priority_list_filtered_to_current_members(
     monkeypatch.setattr(serve, "load_best_model", fake_best)
     asyncio.run(serve._warmup_prediction_cache())
     assert seen == ["B.JK", "D.JK"]
+
+
+def _metric(text, name):
+    """The value of an unlabelled sample ``name`` in a Prometheus exposition."""
+    for line in text.splitlines():
+        if line.startswith(name + " "):
+            return float(line.split()[1])
+    raise AssertionError(f"{name} not exposed")
+
+
+def test_metrics_expose_the_cache_figures_cache_reports(world, tmp_path, monkeypatch):
+    """The provisioned dashboard reads cache coverage from Prometheus, not /cache.
+
+    Grafana has only a Prometheus datasource, so the three cache panels need the
+    figures as gauges.  They are computed at scrape time from the same query as
+    ``/cache``, so the two can never disagree: two tickers cached today (B twice,
+    under two schemas), one stale row from yesterday, three current members.
+    """
+    monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "metrics.db"))
+    today = str(serve.date.today())
+    conn = serve._get_cache_conn()
+    rows = [
+        ("B.JK", serve.CACHE_WINDOW_DEFAULT, "s1", today, "{}"),
+        ("B.JK", serve.CACHE_WINDOW_DEFAULT, "s2", today, "{}"),
+        ("D.JK", serve.CACHE_WINDOW_DEFAULT, "s1", today, "{}"),
+        ("E.JK", serve.CACHE_WINDOW_DEFAULT, "s1", "2000-01-01", "{}"),
+    ]
+    conn.executemany("INSERT INTO cache VALUES (?,?,?,?,?)", rows)
+    conn.commit()
+    conn.close()
+
+    status = world.client.get("/cache").json()
+    text = world.client.get("/metrics").text
+
+    assert status["cached_today"] == 2
+    assert _metric(text, "prediction_cache_tickers_today") == status["cached_today"]
+    assert _metric(text, "prediction_cache_entries") == status["total_cached"] == 4
+    assert _metric(text, "lq45_current_members") == status["total_tickers"] == 3

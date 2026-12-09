@@ -575,7 +575,7 @@ def test_coverage_cannot_exceed_the_universe(cache_db):
 
     Two schema fingerprints for the same ticker are two rows and one cached
     ticker.  Counting rows would report ``90/45 (200%)`` for a fully cached
-    universe — and ``monitoring/indonesian_stock_dashboard_v3.json`` reads this
+    universe — and ``monitoring/grafana/dashboards/lq45-prediction-system.json`` reads this
     figure as "how many of the 45 tickers".
     """
     import serve

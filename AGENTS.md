@@ -51,7 +51,12 @@ Python 3.11, local venv at `venv/`.
   git; maps ticker → model folder. Every prediction resolves models through it.
 - `scripts/` — operational one-offs run by hand or by CI; not imported by `src/`.
 - `monitoring/` — Prometheus scrape config plus provisioned Grafana
-  datasources and dashboards.
+  datasources and dashboards. Grafana loads only what is in
+  `monitoring/grafana/dashboards/`; its home dashboard is
+  `lq45-prediction-system.json`, whose cache panels read the
+  `prediction_cache_tickers_today`, `prediction_cache_entries` and
+  `lq45_current_members` gauges from the API's `/metrics` (Prometheus is the only
+  datasource). The JSON files directly under `monitoring/` are not loaded.
 - `app/` — gitignored, holds only a stray `mlflow.db`. Not application code.
 - `data/intraday/`, `data/sentiment/`, `data/prediction_cache.db` are caches;
   `data/raw/stocks.csv` and `data/processed/features.csv` are DVC-tracked.
