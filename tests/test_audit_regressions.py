@@ -186,17 +186,16 @@ FUNDAMENTAL_FIELDS = (
 #: training had none, and the column reaches the model as a constant NaN.  The
 #: groups behind the map:
 #:
-#: * ``debt_to_equity`` — the seven banks (BBCA, BBRI, BMRI, BBNI, BBTN, BRIS,
-#:   ARTO);  ``totalDebt/equity`` is not published for them.
-#: * ``dividend_yield`` — the seven non-payers (AMMN, ARTO, BREN, BRPT, GOTO,
-#:   MBMA, MDKA).
-#: * ``pe_ratio`` — the three tickers with no trailing P/E (EXCL, GOTO, MDKA).
-#: * ``sector_relative_strength`` / ``sector_return_1d`` /
-#:   ``sector_volume_ratio`` — ADMR.JK.  ``compute_cross_stock_features`` only
-#:   computes the sector family when the ticker's sector has more than one member
-#:   (``src/features/market.py:149``); ADMR's rows carry none of the three, so
-#:   its model was fitted with them constant-NaN while serving now computes them
-#:   (ADMR sits in ``energy_mining`` with twelve peers today).
+#: * ``debt_to_equity`` — no entry: the seven banks' rows still carry no value,
+#:   but the 2026-12-09 shared SHAP schema no longer selects the column, so no
+#:   model is fitted on it.
+#: * ``pe_ratio`` — five tickers with no trailing P/E (BUKA, EXCL, PTMP, PTPP,
+#:   WIKA).
+#: * The previous measurement's ``dividend_yield`` entries (AMMN, ARTO, BREN, BRPT,
+#:   GOTO, MBMA, MDKA), the GOTO/MDKA ``pe_ratio`` entries and ADMR's ``sector_*``
+#:   columns are gone: the artefact rebuilt on 2026-12-09 carries values for them
+#:   (e.g. AMMN ``dividend_yield`` 816/816 rows, ADMR ``sector_return_1d``
+#:   1175/1175; ADMR's family is computed now, see :data:`REVIVED_BY_SERVING`).
 #:
 #: A column listed here is a **dead feature for that model** — it is in the
 #: schema but was constant-NaN across every row the model was fitted on, so the
@@ -207,21 +206,11 @@ FUNDAMENTAL_FIELDS = (
 #: per-ticker check cannot quietly stop reporting it, and so the map cannot be
 #: widened to excuse a *new* dead column.
 TRAINING_ALL_NAN_BY_TICKER = {
-    "ADMR.JK": ("sector_relative_strength", "sector_return_1d", "sector_volume_ratio"),
-    "AMMN.JK": ("dividend_yield",),
-    "ARTO.JK": ("debt_to_equity", "dividend_yield"),
-    "BBCA.JK": ("debt_to_equity",),
-    "BBNI.JK": ("debt_to_equity",),
-    "BBRI.JK": ("debt_to_equity",),
-    "BBTN.JK": ("debt_to_equity",),
-    "BMRI.JK": ("debt_to_equity",),
-    "BREN.JK": ("dividend_yield",),
-    "BRIS.JK": ("debt_to_equity",),
-    "BRPT.JK": ("dividend_yield",),
+    "BUKA.JK": ("pe_ratio",),
     "EXCL.JK": ("pe_ratio",),
-    "GOTO.JK": ("dividend_yield", "pe_ratio"),
-    "MBMA.JK": ("dividend_yield",),
-    "MDKA.JK": ("dividend_yield", "pe_ratio"),
+    "PTMP.JK": ("pe_ratio",),
+    "PTPP.JK": ("pe_ratio",),
+    "WIKA.JK": ("pe_ratio",),
 }
 
 #: Measured: the schema column that is all-NaN in the served row while that
@@ -233,7 +222,7 @@ TRAINING_ALL_NAN_BY_TICKER = {
 #: ``ob_nearest_bearish_distance`` is ``(close - ob_bearish_level.ffill()) /
 #: close`` (``src/features/ict.py:136``).  The ``ffill`` carries the most recent
 #: bearish order-block level forward across a gap of any length, so the column is
-#: populated in 72–99 % of each of these tickers' committed rows.  A request,
+#: populated in 75–97 % of each of these tickers' committed rows.  A request,
 #: though, carries ``yf.download(period="250d")`` rows — the latest block cited
 #: is ``src/serve.py:1057``; ``src/serve.py:122`` and ``src/serve.py:964`` issue
 #: the same call on the warm-up and single-ticker paths — and the ICT family is
@@ -242,31 +231,37 @@ TRAINING_ALL_NAN_BY_TICKER = {
 #:
 #: ``period="250d"`` is **calendar** days, not rows.  The local universe
 #: snapshot (``data/raw/stocks.csv``, DVC-tracked, refreshed by
-#: ``src/ingest.py``) ends ``2026-11-20``, so the served window opens 250
-#: calendar days earlier at ``2026-03-15``; after ``ta.utils.dropna``
+#: ``src/ingest.py``) ends ``2026-12-09``, so the served window opens 250
+#: calendar days earlier at ``2026-04-03``; after ``ta.utils.dropna``
 #: (``src/serve.py:578``), which the universe loader applies per ticker, the
-#: frame ``build_inference_features`` is handed holds **165** rows for every
-#: ticker.  Measured on that frame:
+#: frame ``build_inference_features`` is handed holds **169** rows for every
+#: ticker but PTPP and WIKA, whose last printed session is 2026-12-08 (168).
+#: Measured on that frame, for the whole 81-ticker ever-listed fleet:
 #:
-#: | ticker  | served window | last bearish block before the final row | first tail(n) that finds it | value there | training rows live |
-#: |---------|--------------:|----------------------------------------:|----------------------------:|------------:|-------------------:|
-#: | BRIS.JK | NaN           | 173 rows (2026-03-03)                   | tail(190)                   | -1.0086     | 1501/1548          |
-#: | GOTO.JK | NaN           | 367 rows (2025-05-15)                   | tail(385)                   | -2.0370     | 713/989            |
-#: | TLKM.JK | NaN           | 172 rows (2026-03-04)                   | tail(190)                   | -0.6473     | 1500/1547          |
+#: | ticker  | served window | window rows | first tail(n) that finds a block | value there | training rows live |
+#: |---------|--------------:|------------:|---------------------------------:|------------:|-------------------:|
+#: | BRIS.JK | NaN           | 169         | tail(201)                        | -1.1086     | 1625/1672          |
+#: | GOTO.JK | NaN           | 169         | tail(395)                        | -2.1538     | 837/1113           |
+#: | INTP.JK | NaN           | 169         | tail(222)                        | -0.0118     | 1625/1672          |
+#: | PTPP.JK | NaN           | 168         | tail(318)                        | -1.3478     | 1624/1671          |
+#: | TLKM.JK | NaN           | 169         | tail(200)                        | -0.6316     | 1624/1671          |
+#: | WIKA.JK | NaN           | 168         | tail(510)                        | -0.8529     | 1624/1671          |
 #:
 #: **This map is a function of the snapshot's end date.**  Which tickers have a
 #: bearish order block inside the window changes as the window slides, so every
-#: ingest can move it.  On the snapshot ending ``2026-06-15`` (window opening
-#: ``2025-10-08``, 160 rows) it named ADMR, AMRT, CTRA, GOTO and MAPA instead;
-#: the refresh to ``2026-11-20`` dropped four of those and added BRIS and TLKM.
-#: The mechanism is the same throughout, which is why this is re-measured rather
-#: than widened.  The window must be located by date, never as ``tail(250)``:
+#: ingest can move it.  On the snapshot ending ``2026-11-20`` (window opening
+#: ``2026-03-15``, 165 rows, 45 tickers) it named BRIS, GOTO and TLKM; the
+#: refresh to ``2026-12-09`` added INTP, PTPP and WIKA, the last two being
+#: ex-members the fleet now carries.  On ``2026-06-15`` it named ADMR, AMRT,
+#: CTRA, GOTO and MAPA.  The mechanism is the same throughout, which is why
+#: this is re-measured rather than widened.  The window must be located by
+#: date, never as ``tail(250)``:
 #: on the earlier snapshot that row-count window landed on the far side of
 #: CTRA's block and hid a served NaN.
 #:
 #: Verdict, and why this is a pinned exception rather than a widened assertion:
 #:
-#: * it is **not an absent column** — training populated it for 72–97 % of these
+#: * it is **not an absent column** — training populated it for 75–97 % of these
 #:   tickers' rows (table above), and the value reappears as soon as the window
 #:   is deep enough, so the served NaN is a property of the request window;
 #: * it is **not** the deferred index-alignment bug at
@@ -294,7 +289,10 @@ TRAINING_ALL_NAN_BY_TICKER = {
 WINDOW_ALL_NAN_BY_TICKER = {
     "BRIS.JK": ("ob_nearest_bearish_distance",),
     "GOTO.JK": ("ob_nearest_bearish_distance",),
+    "INTP.JK": ("ob_nearest_bearish_distance",),
+    "PTPP.JK": ("ob_nearest_bearish_distance",),
     "TLKM.JK": ("ob_nearest_bearish_distance",),
+    "WIKA.JK": ("ob_nearest_bearish_distance",),
 }
 
 #: Measured: schema columns that are all-NaN across a ticker's own training rows
@@ -303,29 +301,20 @@ WINDOW_ALL_NAN_BY_TICKER = {
 #: finding; so is a column serving *invents* for a model that was never fitted on
 #: it.
 #:
-#: ``ADMR.JK``'s three sector columns, and the evidence is in the repository:
-#:
-#: * the committed training artefact (``data/processed/features.parquet``) has
-#:   ADMR's rows with no sector family at all, while all twelve of its sector
-#:   peers carry live values in the same artefact — ADMR is the only ticker in
-#:   the fleet with an all-NaN ``sector_return_1d``;
-#: * ``4bf00db`` (2026-10-13) added ``ADMR.JK`` to
-#:   ``SECTORS["energy_mining"]``.  Before that commit ADMR was in ``TICKERS``
-#:   and in the name map but in **no** sector, so
-#:   ``compute_cross_stock_features`` found ``sector is None`` for it and never
-#:   computed the family (``src/features/market.py:147-149``);
-#: * the artefact predates it, and the retrain that produced the current fleet
-#:   (``433765f``, 2026-10-14) was fitted on that artefact, so ADMR's model saw
-#:   these three columns as constant NaN.  Serving reads today's ``SECTORS``,
-#:   finds twelve peers, and computes real values for them.
-#:
-#: This is the project rule "``TICKERS`` and ``SECTORS`` must stay in sync"
-#: arriving as a train/serve skew.  The remedy is a rebuild of the training
-#: artefact — a data-side fix, not a source change — so it is reported rather
-#: than papered over.  Pinned so a *new* revival cannot pass unnoticed.
-REVIVED_BY_SERVING = {
-    "ADMR.JK": ("sector_relative_strength", "sector_return_1d", "sector_volume_ratio"),
-}
+#: The map is **empty** on the 2026-12-09 measurement.  It used to hold
+#: ``ADMR.JK``'s three sector columns: the old training artefact predated
+#: ``4bf00db``, which added ADMR to ``SECTORS["energy_mining"]``, so ADMR's rows
+#: carried no sector family while serving computed one.  The full-mode rebuild
+#: of the artefact (2026-12-09) computes the family for ADMR, so training and
+#: serving agree and nothing is revived.  Kept as an explicit empty pin so a
+#: *new* revival cannot pass unnoticed.  Replace, do not merge, after a retrain.
+REVIVED_BY_SERVING: dict[str, tuple[str, ...]] = {}
+
+
+#: Measured on the snapshot ending 2026-12-09: the two ex-members whose last
+#: printed session is 2026-12-08, one short of the benchmark's window.  Replace,
+#: do not merge, after an ingest.
+SHORT_WINDOW_TICKERS = {"PTPP.JK", "WIKA.JK"}
 
 
 def _pair_count(mapping: dict[str, tuple[str, ...]]) -> int:
@@ -937,6 +926,7 @@ def test_no_all_nan_model_feature(features_history, mapped_models, monkeypatch):
     revived_by_serving: dict[str, tuple[str, ...]] = {}
     built_widths: set[int] = set()
     checked: set[str] = set()
+    short_window: set[str] = set()
     started = time.perf_counter()
 
     for ticker in mapped_models:
@@ -949,11 +939,19 @@ def test_no_all_nan_model_feature(features_history, mapped_models, monkeypatch):
         price_history = all_ticker_data[ticker]
         price_history = price_history[price_history.index >= served_cutoff].copy()
         price_history.columns = [str(c) for c in price_history.columns]
-        assert len(price_history) == served_window_rows, (
+        # The fleet is every ever-listed ticker, not today's 45.  A name that is
+        # suspended or being delisted (PTPP, WIKA on this snapshot) stops
+        # printing rows a session early, so its window may be shorter than the
+        # benchmark's by the rows it did not print.  That is a property of the
+        # data, pinned exactly below, not a window that differs from the request's.
+        assert served_window_rows - 1 <= len(price_history) <= served_window_rows, (
             f"{ticker} carries {len(price_history)} rows in the served window, "
-            f"not the {served_window_rows} every other ticker carries — the "
-            f"snapshot is ragged and the window is not the request's"
+            f"against the benchmark's {served_window_rows} — the snapshot is "
+            f"ragged by more than one trailing session and the window is not "
+            f"the request's"
         )
+        if len(price_history) != served_window_rows:
+            short_window.add(ticker)
 
         frame = serve.build_inference_features(
             price_history, ticker, _fundamentals_for(rows, ticker)
@@ -1032,6 +1030,12 @@ def test_no_all_nan_model_feature(features_history, mapped_models, monkeypatch):
         f"{SERVED_LOOKBACK_DAYS} calendar days = {served_window_rows} rows); "
         f"{_pair_count(REVIVED_BY_SERVING)} revived by serving over "
         f"{len(REVIVED_BY_SERVING)}; built column counts {sorted(built_widths)}"
+    )
+    assert short_window == SHORT_WINDOW_TICKERS, (
+        f"the tickers whose served window is a session shorter than the "
+        f"benchmark's changed: measured {sorted(short_window)}, documented "
+        f"{sorted(SHORT_WINDOW_TICKERS)}. Suspended or delisting names stop "
+        f"printing rows; re-measure after an ingest and replace the set."
     )
     assert checked == set(mapped_models), (
         f"Direction 2 measured {sorted(checked)}, not the whole fleet "
@@ -1264,8 +1268,8 @@ def _healthy_news(monkeypatch, cache_dir):
     monkeypatch.setattr(news_sentiment, "_sentiment_analyzer", None)
     monkeypatch.setattr(
         news_sentiment, "requests",
-        types.SimpleNamespace(get=lambda url, params=None, timeout=None: _FakeResponse(
-            200, {"articles": [{"title": "Bank BCA profit rises"}]}
+        types.SimpleNamespace(get=lambda url, params=None, headers=None, timeout=None: _FakeResponse(
+            200, {"status": "success", "results": [{"title": "Bank BCA profit rises"}]}
         )),
     )
     return news_sentiment
@@ -1414,7 +1418,7 @@ SCAN_EXCLUDED_DIRS = frozenset({
 #: and cannot be declared in a requirements file.
 LOCAL_IMPORT_NAMES = frozenset({
     "config", "features", "ingest", "market_calendar", "model_store",
-    "news_sentiment", "serve", "train", "backtest",
+    "news_sentiment", "serve", "train", "backtest", "universe", "cli",
 })
 
 #: Import name -> the distribution that provides it.  Every entry is a *mapping*
@@ -1717,6 +1721,9 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
     _stub_batch_io(monkeypatch)
     response = client.post("/predict/batch", json={"tickers": [unmapped]})
 
+    # Since the dynamic universe this pins the *membership* refusal (a ticker that
+    # was never an LQ45 member, 404 naming it); the ModelNotFound path for a
+    # current member is pinned in tests/test_serve_universe.py.
     # Exact, not tolerant: the handler is deterministic here, so 404 is the only
     # correct status for a client error and 502 belongs to Failure 2 alone.
     assert response.status_code == 404, response.text
@@ -1727,17 +1734,17 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
 
     # ── Failure 2: the feature build fails ───────────────────────────────────
     def explode(*args, **kwargs):
-        raise ValueError("feature build failed for BROKEN.JK")
+        raise ValueError("feature build failed for BBRI.JK")
 
     monkeypatch.setattr(serve, "build_inference_features", explode)
-    broken = client.post("/predict/batch", json={"tickers": ["BROKEN.JK"]})
+    broken = client.post("/predict/batch", json={"tickers": ["BBRI.JK"]})
 
     # The other cause, and its own exact status — 502 is not an alternative to
     # the 404 above, it is what a server-side build failure answers.
     assert broken.status_code == 502, broken.text
     broken_body = broken.json()
     assert "detail" in broken_body, broken_body
-    assert "BROKEN.JK" in broken_body["detail"], broken_body
+    assert "BBRI.JK" in broken_body["detail"], broken_body
     print(f"F12 failing feature build: HTTP {broken.status_code} {broken.text}")
 
     # Neither failure response carries a field a caller could trade on.  The
@@ -1749,15 +1756,15 @@ def test_batch_failure_is_error(tmp_path, monkeypatch):
             f"field {field!r}: {response.text}"
         )
         assert field not in broken.text, (
-            f"the failure response for BROKEN.JK carries a signal-shaped field "
+            f"the failure response for BBRI.JK carries a signal-shaped field "
             f"{field!r}: {broken.text}"
         )
 
     deleted_shape = serve.PredictResponse(
-        ticker="BROKEN.JK",
+        ticker="BBRI.JK",
         prediction=0,
         probability_up=0.0,
-        signal="ERROR: feature build failed for BROKEN.JK",
+        signal="ERROR: feature build failed for BBRI.JK",
     ).model_dump()
     deleted_text = json.dumps(deleted_shape)
     for field in SIGNAL_SHAPED_FIELDS:

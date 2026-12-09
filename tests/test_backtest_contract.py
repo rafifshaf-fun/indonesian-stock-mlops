@@ -205,10 +205,26 @@ def test_the_evaluation_frame_is_the_full_mode_training_artefact(evaluation_fram
 
 
 def test_the_evaluation_frame_is_bounded_to_the_window(evaluation_frame):
+    """The frame is the window's rows, for every stock the window measures.
+
+    The universe a window measures is point-in-time: every ticker that was an
+    LQ45 member at some point in it (``members_during``), not ``config.TICKERS``,
+    which is today's index.  The frame must carry rows for each of them.
+    """
+    from universe import get_universe
+
     assert not evaluation_frame.empty
     assert evaluation_frame.index.min() >= pd.Timestamp(WINDOW_START)
     assert evaluation_frame.index.max() <= pd.Timestamp(WINDOW_END)
-    assert set(evaluation_frame["ticker"].unique()) == set(config.TICKERS)
+    universe = get_universe()
+    frame_tickers = set(evaluation_frame["ticker"].unique())
+    assert frame_tickers <= set(universe.all_tickers())
+    window_members = set(universe.members_during(
+        pd.Timestamp(WINDOW_START).date(), pd.Timestamp(WINDOW_END).date()
+    ))
+    assert window_members <= frame_tickers, (
+        f"window members missing from the frame: {sorted(window_members - frame_tickers)}"
+    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

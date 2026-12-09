@@ -66,7 +66,7 @@ if "%user_choice%"=="2" (
     python src/ingest.py
 
     echo Step 2: Engineering features ^(CI mode^)...
-    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import TICKERS, DATA_PROCESSED_CSV_PATH; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_CSV_PATH, TICKERS, mode='ci')"
+    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import DATA_PROCESSED_CSV_PATH; from universe import get_universe; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_CSV_PATH, get_universe().all_tickers(), mode='ci')"
 
     echo Step 3: Training models...
     python src/train.py
@@ -77,12 +77,12 @@ if "%user_choice%"=="2" (
 
 if "%user_choice%"=="3" (
     echo === FULL RETRAIN ^(All features^) ===
-    echo This fetches intraday data for 45 tickers ^(~15-20 min^).
+    echo This fetches intraday data for every listed ticker, ex-members included ^(~15-20 min^).
     echo Step 1: Fetching stock data + IHSG...
     python src/ingest.py
 
     echo Step 2: Engineering features ^(full mode^)...
-    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import TICKERS, DATA_PROCESSED_PATH; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_PATH, TICKERS, mode='full')"
+    python -c "import sys; sys.path.insert(0,'src'); from features.pipeline import build_feature_set; from config import DATA_PROCESSED_PATH; from universe import get_universe; build_feature_set('data/raw/stocks.csv', DATA_PROCESSED_PATH, get_universe().all_tickers(), mode='full')"
 
     echo Step 3: Training models...
     python src/train.py
@@ -147,7 +147,7 @@ if "%user_choice%"=="8" (
     python src/ingest.py || goto FAIL
     echo Step 2: Engineering features ^(CI mode^)...
     python scripts/ci_features.py || goto FAIL
-    echo Step 3: Training 45 models ^(parallel^)...
+    echo Step 3: Training a model per current member ^(parallel^)...
     python src/train.py --parallel
     echo Step 4: Building model index...
     python scripts/build_model_index.py || goto FAIL

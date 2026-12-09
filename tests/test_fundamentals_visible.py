@@ -894,7 +894,7 @@ def healthy_news(monkeypatch, tmp_path):
         status_code = 200
 
         def json(self):
-            return {"articles": [{"title": "Bank BCA profit rises"}]}
+            return {"status": "success", "results": [{"title": "Bank BCA profit rises"}]}
 
     monkeypatch.setattr(news_sentiment, "CACHE_DIR", str(tmp_path / "sentiment"))
     monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "test-key")

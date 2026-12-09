@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import asyncio
 import aiohttp
-from config import TICKERS
+from universe import get_universe
 
 API_URL = "http://127.0.0.1:8000/predict"
 MAX_RETRIES = 3
@@ -37,16 +37,17 @@ async def predict_one(session: aiohttp.ClientSession, ticker: str, sem: asyncio.
 
 
 async def seed_all(concurrency: int = 8):
-    """Run all 45 predictions in parallel with bounded concurrency."""
+    """Run a prediction for every current member in parallel with bounded concurrency."""
+    tickers = get_universe().current_members()
     sem = asyncio.Semaphore(concurrency)
     async with aiohttp.ClientSession() as session:
-        tasks = [predict_one(session, t, sem) for t in TICKERS]
+        tasks = [predict_one(session, t, sem) for t in tickers]
         results = await asyncio.gather(*tasks, return_exceptions=True)
     ok = sum(1 for r in results if isinstance(r, dict) and "signal" in r)
-    print(f"\nDone: {ok}/{len(TICKERS)} predictions seeded to Grafana")
+    print(f"\nDone: {ok}/{len(tickers)} predictions seeded to Grafana")
     return results
 
 
 if __name__ == "__main__":
-    print(f"Seeding {len(TICKERS)} tickers in parallel...")
+    print(f"Seeding {len(get_universe().current_members())} tickers in parallel...")
     asyncio.run(seed_all())

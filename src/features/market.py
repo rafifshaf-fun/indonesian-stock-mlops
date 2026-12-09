@@ -1,6 +1,8 @@
 """
 Market context & cross-stock features (~15 features).
 IHSG returns, relative strength, beta, breadth, sector features.
+Breadth and sector features compare a ticker with the point-in-time LQ45
+members on each row date (``universe.Universe``).
 """
 import os
 import numpy as np
@@ -13,7 +15,8 @@ _parent = os.path.dirname(_curr)
 if _parent not in _sys.path:
     _sys.path.insert(0, _parent)
 
-from config import SECTORS, get_logger
+from config import get_logger
+from universe import Universe, UniverseError
 
 logger = get_logger(__name__)
 
@@ -80,18 +83,68 @@ def compute_market_context(df: pd.DataFrame, ihsg: pd.DataFrame,
     return df
 
 
+def _member_mask(dates, columns: list, members_of) -> np.ndarray:
+    """``rows x columns`` booleans: is ``columns[j]`` in ``members_of(dates[i])``.
+
+    ``members_of`` is called once per distinct date (the universe also caches
+    per date), so the cost is one membership lookup per row, not per row and
+    ticker.
+    """
+    position = {t: j for j, t in enumerate(columns)}
+    mask = np.zeros((len(dates), len(columns)), dtype=bool)
+    by_date: dict = {}
+    for i, d in enumerate(dates):
+        cols = by_date.get(d)
+        if cols is None:
+            cols = [position[t] for t in members_of(d) if t in position]
+            by_date[d] = cols
+        mask[i, cols] = True
+    return mask
+
+
+def _sector_or_none(universe: Universe, ticker: str):
+    try:
+        return universe.sector_of(ticker)
+    except UniverseError:
+        return None
+
+
 def compute_cross_stock_features(df: pd.DataFrame, ticker: str,
                                  all_ticker_data: dict,
-                                 tickers: list) -> pd.DataFrame:
-    """Add cross-stock features to an already-engineered feature DataFrame.
+                                 universe: Universe) -> pd.DataFrame:
+    """Add point-in-time cross-stock features to an engineered feature frame.
 
-    Modifies df in-place by adding: market breadth, sector return, sector rank.
+    Every comparison on row date ``d`` is made against the LQ45 members **on
+    ``d``** (``universe.members_on(d)``), not against whichever tickers happen to
+    be in ``all_ticker_data``, so a stock that has left the index (or not yet
+    joined it) contributes nothing to another stock's row on a day it was not a
+    member.  The same function runs on the training and the serving path.
+
+    * ``market_breadth`` — fraction of the members on ``d`` that have a close on
+      ``d`` whose close is above their previous available close.  Denominator:
+      those members with a close on ``d``.  ``0.5`` when there are none.
+    * ``market_advance_decline`` — (ups - downs) over the same denominator;
+      ``0.0`` when there are none.
+    * The sector set on ``d`` is ``universe.sector_peers_on(ticker, d)`` plus the
+      ticker itself (it is compared with its own sector's members on ``d`` even
+      on rows where it is not a member).
+      ``sector_return_1d`` is the mean 1-day return over the set (``0.0`` when no
+      member of the set has one), ``sector_relative_strength`` the ticker's
+      1-day return minus it, ``sector_rank_5d`` the percentile rank of the
+      ticker's 5-day return within the set, and ``sector_volume_ratio`` the
+      ticker's volume over the set's mean volume.
+
+    Column presence never depends on dates or on the window passed in: the
+    breadth columns are emitted iff more than one ticker in ``all_ticker_data``
+    has a ``Close``, and the sector columns iff at least two tickers in
+    ``all_ticker_data`` share the ticker's sector.
 
     Args:
         df: Already-engineered feature DataFrame for the ticker (must have 'Close')
         ticker: Current ticker symbol
-        all_ticker_data: Dict of {ticker: DataFrame} with raw OHLCV for all tickers
-        tickers: Full ticker list
+        all_ticker_data: Dict of {ticker: DataFrame} with raw OHLCV for every
+            ticker that may be a member on some row date (``all_tickers()``)
+        universe: The dated LQ45 universe
 
     Returns:
         Same DataFrame with cross-stock columns appended.
@@ -99,92 +152,75 @@ def compute_cross_stock_features(df: pd.DataFrame, ticker: str,
     if df is None or len(df) < 5:
         return df
 
-    closes = {}
-    for t in tickers:
-        if t in all_ticker_data and "Close" in all_ticker_data[t].columns:
-            closes[t] = all_ticker_data[t]["Close"]
+    index = df.index
+    dates = pd.DatetimeIndex(index).date
+
+    closes = {t: d["Close"] for t, d in all_ticker_data.items() if "Close" in d.columns}
 
     if len(closes) > 1:
-        common_idx = df.index
-        breadth = pd.Series(0.0, index=common_idx)
-        for idx in common_idx:
-            ups = 0
-            for t in closes:
-                if idx not in closes[t].index:
-                    continue
-                series_slice = closes[t].loc[:idx]
-                if len(series_slice) >= 2 and series_slice.iloc[-1] > series_slice.iloc[-2]:
-                    ups += 1
-            total = len(closes)
-            breadth.loc[idx] = ups / total if total > 0 else 0.5
-        df["market_breadth"] = breadth
-
-        adv = pd.Series(0.0, index=common_idx)
-        dec = pd.Series(0.0, index=common_idx)
-        for idx in common_idx:
-            ups = 0
-            downs = 0
-            for t in closes:
-                if idx not in closes[t].index:
-                    continue
-                series_slice = closes[t].loc[:idx]
-                if len(series_slice) >= 2:
-                    if series_slice.iloc[-1] > series_slice.iloc[-2]:
-                        ups += 1
-                    elif series_slice.iloc[-1] < series_slice.iloc[-2]:
-                        downs += 1
-            adv.loc[idx] = ups
-            dec.loc[idx] = downs
-        df["market_advance_decline"] = (adv - dec) / len(closes) if len(closes) > 0 else 0
+        names = list(closes)
+        members = _member_mask(dates, names, universe.members_on)
+        has_close = np.column_stack([closes[t].reindex(index).notna().to_numpy()
+                                     for t in names])
+        # "Up" is the close on d against the previous available close in that
+        # ticker's own series, exactly as before.
+        up = np.column_stack([(closes[t] > closes[t].shift(1))
+                              .reindex(index, fill_value=False).to_numpy(dtype=bool)
+                              for t in names])
+        down = np.column_stack([(closes[t] < closes[t].shift(1))
+                                .reindex(index, fill_value=False).to_numpy(dtype=bool)
+                                for t in names])
+        counted = members & has_close
+        total = pd.Series(counted.sum(axis=1), index=index, dtype=float)
+        ups = pd.Series((up & counted).sum(axis=1), index=index, dtype=float)
+        downs = pd.Series((down & counted).sum(axis=1), index=index, dtype=float)
+        has_members = total > 0
+        safe_total = total.where(has_members, 1.0)
+        df["market_breadth"] = (ups / safe_total).where(has_members, 0.5)
+        df["market_advance_decline"] = ((ups - downs) / safe_total).where(has_members, 0.0)
 
     # Sector features
-    sector = None
-    for sec_name, sec_tickers in SECTORS.items():
-        if ticker in sec_tickers:
-            sector = sec_name
-            break
-
-    if sector:
-        sec_tickers = [t for t in SECTORS[sector] if t in all_ticker_data]
+    sector = _sector_or_none(universe, ticker)
+    if sector is not None:
+        sec_tickers = [t for t in all_ticker_data if _sector_or_none(universe, t) == sector]
         if len(sec_tickers) > 1:
-            common_idx = df.index
-            sector_return = pd.Series(0.0, index=common_idx)
-            for idx in common_idx:
-                rets = []
-                for st in sec_tickers:
-                    if st in all_ticker_data and "Close" in all_ticker_data[st].columns:
-                        st_close = all_ticker_data[st]["Close"]
-                        if idx in st_close.index:
-                            loc_idx = st_close.index.get_loc(idx)
-                            if loc_idx > 0:
-                                rets.append(st_close.iloc[loc_idx] / st_close.iloc[loc_idx-1] - 1)
-                sector_return.loc[idx] = np.mean(rets) if rets else 0.0
+            in_set = _member_mask(dates, sec_tickers,
+                                  lambda d: universe.sector_peers_on(ticker, d))
+            if ticker in sec_tickers:
+                in_set[:, sec_tickers.index(ticker)] = True
+
+            sec_closes = {t: all_ticker_data[t]["Close"] for t in sec_tickers
+                          if "Close" in all_ticker_data[t].columns}
+            set_mask = pd.DataFrame(in_set, index=index, columns=sec_tickers)
+
+            rets = pd.DataFrame({t: (c / c.shift(1) - 1).reindex(index)
+                                 for t, c in sec_closes.items()},
+                                index=index, columns=list(sec_closes))
+            sector_return = (rets.where(set_mask[rets.columns])
+                             .mean(axis=1).fillna(0.0))
             df["sector_return_1d"] = sector_return
 
             ticker_ret = df["Close"].pct_change()
             df["sector_relative_strength"] = ticker_ret - sector_return
 
-            # Sector rank (5-day return percentile within sector)
-            five_day_rets = {}
-            for st in sec_tickers:
-                if st in all_ticker_data:
-                    st_close = all_ticker_data[st]["Close"]
-                    ret_5d = st_close.pct_change(periods=5).reindex(common_idx)
-                    five_day_rets[st] = ret_5d
-            if five_day_rets:
-                ret_df = pd.DataFrame(five_day_rets, index=common_idx)
-                ranks = ret_df.rank(axis=1, pct=True)
+            # Sector rank (5-day return percentile within the set on that row)
+            if sec_closes:
+                five_day = pd.DataFrame({t: c.pct_change(periods=5).reindex(index)
+                                         for t, c in sec_closes.items()},
+                                        index=index, columns=list(sec_closes))
+                ranks = five_day.where(set_mask[five_day.columns]).rank(axis=1, pct=True)
                 if ticker in ranks.columns:
                     df["sector_rank_5d"] = ranks[ticker]
 
-            # Sector volume ratio
+            # Sector volume ratio (ticker volume over the set's mean volume)
             if "Volume" in df.columns:
-                sec_volumes = []
-                for st in sec_tickers:
-                    if st in all_ticker_data and "Volume" in all_ticker_data[st].columns:
-                        sec_volumes.append(all_ticker_data[st]["Volume"].reindex(common_idx))
-                if sec_volumes:
-                    avg_sec_vol = pd.concat(sec_volumes, axis=1).mean(axis=1)
+                vol_tickers = [t for t in sec_tickers
+                               if "Volume" in all_ticker_data[t].columns]
+                if vol_tickers:
+                    vols = pd.DataFrame({t: all_ticker_data[t]["Volume"].reindex(index)
+                                         for t in vol_tickers},
+                                        index=index, columns=vol_tickers)
+                    avg_sec_vol = vols.where(set_mask[vol_tickers]).mean(axis=1)
                     df["sector_volume_ratio"] = df["Volume"] / avg_sec_vol.replace(0, np.nan)
 
     return df

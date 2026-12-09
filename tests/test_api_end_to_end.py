@@ -30,7 +30,7 @@ real:
 * A symbol the committed file cannot answer — ``IDR=X`` for the daily macro
   fetch, or ``yf.Ticker(...).info`` for fundamentals — is **refused and
   recorded**, never fabricated.  ``requests.get``/``post`` are refused the same
-  way, which is what the BI-rate scrape and (with a key set) NewsAPI reach.
+  way, which is what the BI-rate scrape and (with a key set) newsdata.io reach.
 * ``features.fetchers.fetch_fred_macro`` is a fifth seam, and the one whose
   absence used to make this file's "offline" claim untrue whenever
   ``FRED_API_KEY`` was exported: ``refresh_daily_cache`` really runs here (the
@@ -419,7 +419,7 @@ def api(tmp_path, monkeypatch):
     patch of ``urllib.request.urlopen`` rebinds nothing it calls.  The second
     layer is a socket guard that refuses any **non-loopback** ``connect`` and
     records the attempt: it catches the ``requests``/``urllib3`` routes — the
-    BI-rate scrape and NewsAPI — and any other bare Python socket, and it turns
+    BI-rate scrape and newsdata.io — and any other bare Python socket, and it turns
     "there is no other egress" from an assumption into an assertion at the end of
     every test in this file.  Two routes it cannot see are named rather than
     implied: ``curl_cffi``'s libcurl connect (above, which is why the fakes and
@@ -943,3 +943,14 @@ def test_the_import_wrapper_hides_nothing_else():
     """The one wrapped import captured the one known starlette message, or none."""
     assert set(_IMPORT_WARNINGS) <= {EXPECTED_IMPORT_WARNING}, _IMPORT_WARNINGS
     assert len(_IMPORT_WARNINGS) <= 1, _IMPORT_WARNINGS
+
+
+def test_a_prediction_becomes_the_tickers_latest_signal_on_metrics(api):
+    """The dashboard's signal table is fed by the predict path itself, not a side job."""
+    api.fresh_cache("signal.db")
+    body = api.body()
+    text = api.client.get("/metrics").text
+    line = next(l for l in text.splitlines()
+                if l.startswith("lq45_signal_probability_up{") and f'ticker="{TICKER}"' in l)
+    assert float(line.rsplit(" ", 1)[1]) == body["probability_adjusted"]
+    assert f'signal="{body["signal_adjusted"]}"' in line

@@ -21,8 +21,8 @@ This project demonstrates production-grade MLOps practices including **SHAP feat
 | 🤖 **SHAP Feature Selection** | TreeExplainer prunes to top-60 features per ticker for faster inference |
 | 🔄 **Expanding Walk-Forward CV** | Each fold's training window grows — simulates real-world retraining |
 | 🎯 **XGBoost + LightGBM Ensemble** | Soft-vote blend of XGBoost & LightGBM for better generalization |
-| ⚡ **Parallel Training** | Joblib parallel across all 45 tickers (~15-20 min total) |
-| 📰 **VADER Sentiment Overlay** | NewsAPI headlines → ±10% confidence adjustment in real-time |
+| ⚡ **Parallel Training** | Joblib parallel across the current and announced LQ45 members (~15-20 min total) |
+| 📰 **VADER Sentiment Overlay** | newsdata.io news → ±10% confidence adjustment in real-time |
 | 🧠 **SHAP Feature Importance** | Per-ticker feature importance plots logged to MLflow |
 | 💾 **SQLite Prediction Cache** | Sub-second responses after first daily hit |
 | 📡 **Async Metric Seeding** | `aiohttp` parallel POST with exponential backoff to Prometheus |
@@ -39,7 +39,7 @@ flowchart TB
         YH["Yahoo Finance (OHLCV)"]
         FR["FRED API (Macro + Commodities)"]
         BI["Bank Indonesia (BI Rate)"]
-        NA["NewsAPI (Headlines + VADER)"]
+        NA["newsdata.io (News + VADER)"]
     end
 
     subgraph Features["Feature Engineering (174 cols)"]
@@ -105,8 +105,9 @@ flowchart TB
 │   ├── train.py                # XGBoost + LGBM training with SHAP, expanding CV, parallel
 │   ├── serve.py                # FastAPI prediction server with sentiment overlay
 │   ├── backtest.py             # Walk-forward backtesting engine
-│   ├── news_sentiment.py       # NewsAPI + VADER sentiment analysis
-│   └── config.py               # Single source of truth: tickers, sectors, feature flags
+│   ├── news_sentiment.py       # newsdata.io + VADER sentiment analysis
+│   ├── universe.py             # Dated LQ45 membership, read from data/universe/ (the source of truth for tickers)
+│   └── config.py               # Paths, feature flags; TICKERS/SECTORS are compatibility views
 ├── cli.py                      # Unified CLI (predict, backtest, sentiment, train, serve, status, list)
 ├── data/
 │   ├── raw/                    # Raw OHLCV CSVs (stocks.csv, ihsg.csv)
@@ -145,7 +146,7 @@ cd indonesian-stock-mlops
 # Copy and edit .env (never commit this file)
 # Add keys for optional features:
 #   FRED_API_KEY    → macro/commodity data (https://fred.stlouisfed.org)
-#   NEWSAPI_KEY     → news sentiment scores (https://newsapi.org)
+#   NEWSAPI_KEY     → news sentiment scores (https://newsdata.io)
 ```
 
 ### 3. Start the stack
@@ -191,6 +192,25 @@ python scripts/build_model_index.py
 docker compose up -d --force-recreate api
 python scripts/seed_metrics.py
 ```
+
+### 6. LQ45 Review (when IDX announces a change)
+```bash
+# A swap: closes the leaving spell the trading day before --effective, opens the new one
+python scripts/update_universe.py --effective 2027-02-02 --announced 2027-01-27 \
+    --source "<IDX announcement ref>" --remove XXXX --add YYYY:consumer --add ZZZZ:banking
+
+# A review that changed nothing
+python scripts/update_universe.py --effective 2027-02-02 --announced 2027-01-27 \
+    --source "<ref>" --no-change
+```
+Run it at announcement; it validates before writing and then prints the retrain steps.
+Exit codes: 0 written, 2 bad arguments, 3 validation failed (nothing written in either case),
+4 a file could not be renamed into place part-way (e.g. open in Excel): it names the files
+replaced and not replaced; restore with `git checkout -- data/universe/` and re-run.
+Serving switches membership on the effective day without a restart: the API re-reads
+`data/universe/` when the files change (an edit that fails validation is logged and the
+previous universe is kept). A new entrant's model is served after the retrain steps,
+which end with `--force-recreate api`.
 
 ---
 
@@ -285,7 +305,7 @@ python cli.py train --ticker BBCA.JK --tune      # Tune single ticker
 
 # Status & Info
 python cli.py status                             # Check API health
-python cli.py list                               # List all tickers by sector
+python cli.py list                               # Current members with sector and start date
 ```
 
 ---
@@ -297,7 +317,7 @@ python cli.py list                               # List all tickers by sector
 | Yahoo Finance | OHLCV, PE/PB, market cap, ROE, USD/IDR | Daily |
 | FRED API | WTI oil, gold, coal, nickel, VIX, US 10Y | Daily |
 | Bank Indonesia | BI 7-Day Reverse Repo Rate | Per meeting |
-| NewsAPI | English + Indonesian news headlines | Per request |
+| newsdata.io | English news headlines (last 48 hours on the free plan) | Per request |
 | VADER | Lexicon-based sentiment on headlines | Per request |
 
 ---
@@ -309,16 +329,16 @@ python cli.py list                               # List all tickers by sector
 - **Feature Selection** — SHAP TreeExplainer (top-60 features per ticker, `--no-shap` to disable)
 - **Validation** — Expanding walk-forward CV (each fold grows, `--no-expand-cv` for fixed windows)
 - **Calibration** — none. A calibration step was present but never ran (it called a name that does not exist, and its `except Exception` hid the `NameError`), so it has been removed. Probabilities are the model's raw `predict_proba` output; re-adding calibration is a separate, tested change.
-- **Parallel Training** — `--parallel` flag uses joblib across all 45 tickers (~15-20 min)
+- **Parallel Training** — `--parallel` flag uses joblib across the selected tickers (~15-20 min)
 - **Features** — 174 raw → 60 after SHAP pruning
-- **Sentiment overlay** — ±10% adjustment from VADER news sentiment via NewsAPI; a failed fetch is reported in the response's `degraded` list rather than being read as neutral sentiment
+- **Sentiment overlay** — ±10% adjustment from VADER news sentiment via newsdata.io; a failed fetch is reported in the response's `degraded` list rather than being read as neutral sentiment
 - **Drift Detection** — not computed. `drift_warning` and `drift_score` are retained on the response for compatibility and are currently always `false` and `0.0`; wiring PSI needs a reference distribution and has not been done.
 
 ### Training Options
 
 | Flag | Default | Description |
 |---|---|---|
-| `--parallel` | false | Train all 45 tickers in parallel via joblib |
+| `--parallel` | false | Train the selected tickers (default: current and announced members) in parallel via joblib |
 | `--no-shap` | false | Disable SHAP feature selection (use correlation pruning) |
 | `--no-expand-cv` | false | Use fixed TimeSeriesSplit instead of expanding CV |
 | `--no-blend` | false | Disable LGBM blend (XGBoost only) |
@@ -333,7 +353,7 @@ python cli.py list                               # List all tickers by sector
 | `ict_suite` | true | 25 ICT Smart Money Concepts features |
 | `volume_profile` | true | 20 intraday volume profile features |
 | `market_context` | true | 15 market/cross-stock features |
-| `news_sentiment` | true | VADER sentiment from NewsAPI |
+| `news_sentiment` | true | VADER sentiment from newsdata.io, fetched at serving only (feature builds write 0.0) |
 | `fred_macro` | true | FRED macro indicators |
 | `bi_rate` | true | Bank Indonesia rate scraping |
 | `google_trends` | true | Google Trends sentiment |

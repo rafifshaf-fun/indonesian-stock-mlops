@@ -38,6 +38,7 @@ from .enhanced_mas import compute_enhanced_mas
 from .ict import compute_ict_features
 from .volume_profile import compute_volume_profile_features
 from .market import load_ihsg_data, compute_market_context, compute_cross_stock_features
+from universe import get_universe
 
 
 class _NotSupplied:
@@ -186,7 +187,8 @@ def build_features(df, ticker, *, fundamentals, usdidr, fred_macro, bi_rate,
             features are applied by build_feature_set once every ticker has been
             engineered, because the sector/breadth columns need the full frame.
         news_sentiment: Sentiment score to store (used when the flag is on and
-            mode is not 'ci'; otherwise the column is 0.0).  This keeps its
+            mode is not 'ci'; otherwise the column is 0.0).  Only serving
+            passes a fetched score; the training wrapper always passes 0.0.  This keeps its
             ``0.0`` default deliberately: it is the value the column always
             carries, and the visibility of a *failed* sentiment fetch belongs to
             the serving overlay (``PredictResponse.degraded``), not here.
@@ -356,10 +358,14 @@ def engineer_features_for_ticker(df, ticker, fundamentals, usdidr, fred_macro,
     if len(dropna(df[ticker].copy())) < 50:
         return None
 
-    # ── News Sentiment ───────────────────────────────────────────────────
+    # ── News Sentiment: not fetched for training ─────────────────────────
+    # The column is written as 0.0 in every mode, exactly as ``ci`` always did.
+    # newsdata.io returns only *current* headlines, so the one score a build
+    # could fetch was pasted over the ticker's entire history; no model schema
+    # uses the column, and 83 fetches per build overran the free plan's 30
+    # requests per 15 minutes.  Serving still fetches it per request
+    # (``serve.build_inference_features`` and the sentiment overlay).
     news_sentiment = 0.0
-    if FEATURE_FLAGS.get("news_sentiment", True) and mode != "ci":
-        news_sentiment = fetch_news_sentiment(ticker)
 
     # ── Volume Profile (skip in CI mode) ─────────────────────────────────
     vp_features = {}
@@ -398,9 +404,19 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
     Args:
         raw_path: Path to raw OHLCV CSV
         output_path: Path for output Parquet/CSV
-        tickers: List of ticker symbols
+        tickers: Ticker symbols to build rows for — normally
+            ``get_universe().all_tickers()``, so ex-members and new entrants
+            get rows too.
         mode: 'full', 'incremental', or 'ci'
     """
+    universe = get_universe()
+    if FEATURE_FLAGS.get("news_sentiment", True) and mode != "ci":
+        logger.info(
+            "news_sentiment is not fetched for feature builds: newsdata.io serves "
+            "only current headlines, so one score would be pasted over every "
+            "historical row, and no model schema uses the column. It is written "
+            "as 0.0; serving fetches sentiment per request."
+        )
     df = load_data(raw_path)
     start = str(df.index.min().date())
     end = str(df.index.max().date())
@@ -422,10 +438,14 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
         logger.info("Loading IHSG data...")
         ihsg = load_ihsg_data()
 
-    # ── Pre-extract per-ticker Close data for cross-stock features ───────────
+    # ── Pre-extract per-ticker OHLCV for cross-stock features ────────────────
+    # Every listed ticker, not only the ones being built: cross-stock features
+    # compare a row with the members on its date, which may include stocks
+    # outside ``tickers``.  Serving's load_universe_context loads the same set,
+    # so the two paths see identical inputs whatever ``tickers`` is.
     all_ticker_data = {}
     if FEATURE_FLAGS.get("market_context", True):
-        for t in tickers:
+        for t in dict.fromkeys([*universe.all_tickers(), *tickers]):
             try:
                 t_df = df[t].copy()
                 all_ticker_data[t] = dropna(t_df)
@@ -461,7 +481,7 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
             # Cross-stock features (computed after per-ticker processing)
             if FEATURE_FLAGS.get("market_context", True) and all_ticker_data:
                 featured = compute_cross_stock_features(
-                    featured, ticker, all_ticker_data, tickers
+                    featured, ticker, all_ticker_data, universe
                 )
 
             all_features.append(featured)

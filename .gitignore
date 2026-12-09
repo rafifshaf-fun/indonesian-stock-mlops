@@ -12,6 +12,7 @@ data/prediction_cache.db
 mlflow.db
 mlruns/**/artifacts/
 mlruns/1/models.broken-*/
+mlruns/holdout-*/
 app/
 __pycache__/
 *.pyc
@@ -19,3 +20,4 @@ __pycache__/
 *.png
 .ipynb_checkpoints/
 scripts/_diag.py
+data/signals/

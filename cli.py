@@ -4,7 +4,7 @@ Unified CLI — One entry point for all Indonesian Stock MLOps commands.
 Usage:
     python cli.py predict BBCA.JK                 # Single prediction
     python cli.py predict BBCA.JK BBRI.JK --local # Local models
-    python cli.py predict --all                    # All 45 tickers
+    python cli.py predict --all                    # All current members
     python cli.py backtest                         # Full backtest (0.50)
     python cli.py backtest --threshold 0.65        # Higher confidence
     python cli.py sentiment BBCA.JK                # News sentiment score
@@ -13,7 +13,7 @@ Usage:
     python cli.py train --ticker BBCA.JK --tune    # Train + tune single
     python cli.py serve                            # Start API server
     python cli.py status                           # Check API health
-    python cli.py list                             # List all tickers
+    python cli.py list                             # List the current LQ45 members
 """
 import sys, os
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
@@ -37,8 +37,10 @@ def cmd_predict(args):
 
 
 def cmd_backtest(args):
-    """Run walk-forward backtest."""
-    print(f"Running backtest on all tickers (threshold={args.threshold})...")
+    """Run walk-forward backtest; returns the child's exit code."""
+    from universe import get_universe
+    start = args.start or get_universe().earliest_verified().isoformat()
+    print(f"Running backtest (threshold={args.threshold}, start={start})...")
     print("This may take 15-20 minutes.\n")
     os.environ["PYTHONUNBUFFERED"] = "1"
     import subprocess
@@ -46,20 +48,28 @@ def cmd_backtest(args):
         sys.executable, "-u",
         os.path.join(os.path.dirname(__file__), "src", "backtest.py"),
         "--threshold", str(args.threshold),
+        "--start", start,
+        "--slippage-bps", str(args.slippage_bps),
     ]
-    subprocess.run(cmd)
+    if args.end:
+        cmd.extend(["--end", args.end])
+    if args.ticker:
+        cmd.extend(["--ticker", args.ticker])
+    if args.allow_survivorship_bias:
+        cmd.append("--allow-survivorship-bias")
+    return subprocess.run(cmd).returncode
 
 
 def cmd_sentiment(args):
     """Get news sentiment scores."""
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
     from features.fetchers import fetch_news_sentiment
-    from config import TICKERS
+    from universe import get_universe
 
-    tickers = args.tickers if args.tickers else TICKERS
+    tickers = args.tickers if args.tickers else get_universe().current_members()
     for ticker in tickers:
         score = fetch_news_sentiment(ticker)
-        sentiment = "😀 Bullish" if score > 0.15 else ("😟 Bearish" if score < -0.15 else "😐 Neutral")
+        sentiment = "Bullish" if score > 0.15 else ("Bearish" if score < -0.15 else "Neutral")
         print(f"{ticker:12s}  {score:+.4f}  {sentiment}")
 
 
@@ -87,43 +97,67 @@ def cmd_serve(args):
 
 
 def cmd_status(args):
-    """Check API health."""
+    """Check API health, then report the universe (which needs no API)."""
     try:
         import requests
         r = requests.get("http://127.0.0.1:8000/health", timeout=5)
         if r.status_code == 200:
-            print("✅ API is RUNNING")
+            print("[OK] API is RUNNING")
             r2 = requests.get("http://127.0.0.1:8000/tickers", timeout=5)
             if r2.status_code == 200:
                 data = r2.json()
                 print(f"   Tickers: {data.get('count', '?')}")
         else:
-            print("❌ API returned status", r.status_code)
+            print("[FAIL] API returned status", r.status_code)
     except Exception as e:
-        print(f"❌ API unreachable: {e}")
+        print(f"[FAIL] API unreachable: {e}")
+    _print_universe_status()
+
+
+def _print_universe_status():
+    from market_calendar import wib_today
+    from model_store import load_model_index
+    from universe import get_universe
+
+    uni = get_universe()
+    members = uni.current_members()
+    print(f"\nUniverse\n   Current members: {len(members)}")
+
+    mapped = load_model_index()
+    unmapped = sorted(t for t in members if t not in mapped)
+    if unmapped:
+        print(f"   [WARN] {len(unmapped)} without a model: {', '.join(unmapped)}")
+    else:
+        print("   [OK] every current member has a model in the index")
+
+    missed = uni.review_staleness(wib_today())
+    if missed:
+        for day in missed:
+            print(f"   [WARN] LQ45 review effective {day.isoformat()} is not in the universe files")
+    else:
+        print("   [OK] no LQ45 review is overdue")
 
 
 def cmd_list(args):
-    """List all tickers."""
-    from config import TICKERS, SECTORS
-    print(f"\n{'Ticker':12s} {'Sector':20s}")
-    print("-" * 35)
-    for ticker in sorted(TICKERS):
-        sector = "Unknown"
-        for sec_name, sec_tickers in SECTORS.items():
-            if ticker in sec_tickers:
-                sector = sec_name
-                break
-        print(f"{ticker:12s} {sector:20s}")
-    print(f"\nTotal: {len(TICKERS)} tickers in {len(SECTORS)} sectors")
+    """List the current LQ45 members."""
+    from universe import get_universe
+    uni = get_universe()
+    members = uni.current_members()
+    print(f"\n{'Ticker':12s} {'Sector':20s} {'Member since':12s}")
+    print("-" * 46)
+    for ticker in members:
+        since = uni.membership(ticker)[-1].start.isoformat()
+        print(f"{ticker:12s} {uni.sector_of(ticker):20s} {since:12s}")
+    sectors = {uni.sector_of(t) for t in members}
+    print(f"\nTotal: {len(members)} tickers in {len(sectors)} sectors")
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _resolve_tickers(args) -> list:
-    from config import TICKERS
+    from universe import get_universe
     if args.all:
-        return TICKERS
+        return get_universe().current_members()
     if not args.tickers:
         print("No tickers specified. Use --all for all tickers or provide ticker symbols.")
         sys.exit(1)
@@ -254,7 +288,7 @@ def _display_results(results: list, as_json: bool = False):
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser(
         description="Indonesian Stock MLOps CLI",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -266,13 +300,19 @@ def main():
     p_pred.add_argument("tickers", nargs="*", help="Ticker symbols")
     p_pred.add_argument("--local", action="store_true", help="Use local models (no API)")
     p_pred.add_argument("--json", action="store_true", help="JSON output")
-    p_pred.add_argument("--all", action="store_true", help="All 45 tickers")
+    p_pred.add_argument("--all", action="store_true", help="All current members")
     p_pred.add_argument("--timeout", type=int, default=120, help="API timeout (seconds)")
 
     # backtest
     p_bt = sub.add_parser("backtest", help="Run walk-forward backtest")
     p_bt.add_argument("--threshold", type=float, default=0.50, help="Confidence threshold (default: 0.50)")
     p_bt.add_argument("--ticker", type=str, help="Single ticker only")
+    p_bt.add_argument("--start", metavar="YYYY-MM-DD", default=None,
+                      help="First day of the window (default: earliest verified LQ45 review)")
+    p_bt.add_argument("--end", metavar="YYYY-MM-DD", default=None, help="Last day of the window")
+    p_bt.add_argument("--slippage-bps", type=int, default=0, help="Slippage per side in bps")
+    p_bt.add_argument("--allow-survivorship-bias", action="store_true",
+                      help="Allow a window that starts before the verified membership history")
 
     # sentiment
     p_sent = sub.add_parser("sentiment", help="Get news sentiment scores")
@@ -282,7 +322,7 @@ def main():
     p_train = sub.add_parser("train", help="Train models")
     p_train.add_argument("--ticker", type=str, help="Single ticker")
     p_train.add_argument("--tune", action="store_true", help="Enable Optuna hyperparameter tuning")
-    p_train.add_argument("--tune-all", action="store_true", help="Tune all 45 tickers (slow!)")
+    p_train.add_argument("--tune-all", action="store_true", help="No effect: not forwarded to train.py (--tune covers the top-10 tickers)")
     p_train.add_argument("--parallel", action="store_true", help="Parallel training (~4x faster)")
 
     # serve
@@ -292,8 +332,13 @@ def main():
     p_status = sub.add_parser("status", help="Check API server health")
 
     # list
-    p_list = sub.add_parser("list", help="List all tickers by sector")
+    p_list = sub.add_parser("list", help="List current LQ45 members with sector and membership start")
 
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
 
     if not args.command:
@@ -309,7 +354,7 @@ def main():
         "status": cmd_status,
         "list": cmd_list,
     }
-    commands[args.command](args)
+    sys.exit(commands[args.command](args) or 0)
 
 
 if __name__ == "__main__":

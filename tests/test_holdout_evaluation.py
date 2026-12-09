@@ -39,6 +39,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from .test_universe import make_universe
+
 # ``src/backtest.py`` imports mlflow, which imports mlflow.tracing, which imports
 # opentelemetry, whose runtime-context loader still calls the removed
 # ``importlib.metadata`` dict interface.  On Python 3.11 that emits
@@ -100,6 +102,25 @@ def _isolate_the_store_override():
 
 def _business_days(n: int) -> pd.DatetimeIndex:
     return pd.bdate_range(end=END_DATE, periods=n)
+
+
+def _members_throughout(monkeypatch, tmp_path, *tickers: str) -> None:
+    """Make ``tickers`` LQ45 members for the whole of the synthetic frames.
+
+    The backtest trades a ticker only on its member days (Task 9), so these
+    synthetic tickers are given one open spell from 2024-01-02, before every
+    frame below starts, in a universe patched where ``backtest`` looks it up.
+    """
+    root = tmp_path / "universe"
+    root.mkdir()
+    universe = make_universe(
+        root,
+        securities=[(t, t, "banking") for t in tickers],
+        spells=[(t, "2024-01-02", "", "TEST") for t in tickers],
+        reviews=[("2024-01-02", "2023-12-22", "TEST", "")],
+        index_size=len(tickers),
+    )
+    monkeypatch.setattr(backtest, "get_universe", lambda: universe)
 
 
 def _priced_frame(ticker: str, n: int, start: float = 100.0,
@@ -605,6 +626,8 @@ def test_the_backtest_resolves_models_through_the_override(monkeypatch, tmp_path
     monkeypatch.setattr(backtest, "_model_cache", {})
     monkeypatch.setattr(model_store, "_reported_index_diagnostics", set())
 
+    _members_throughout(monkeypatch, tmp_path, "ZZZZ.JK")
+
     model_store.set_model_root(root)
     try:
         result = backtest.backtest_ticker("ZZZZ.JK", _priced_frame("ZZZZ.JK", 120))
@@ -652,8 +675,9 @@ def _run(monkeypatch, tmp_path, frame, tickers, model):
         return model, ["Close"]
 
     monkeypatch.setattr(backtest, "load_model_for", _load)
+    _members_throughout(monkeypatch, tmp_path, *tickers)
     monkeypatch.chdir(tmp_path)
-    return backtest.run_backtest(tickers=tickers)
+    return backtest.run_backtest(tickers=tickers, start=str(frame.index.min().date()))
 
 
 def test_a_run_names_every_ticker_it_could_not_measure_and_why(
@@ -713,6 +737,7 @@ def test_the_buy_hold_return_is_the_windows_price_change(monkeypatch, tmp_path):
     monkeypatch.setattr(backtest, "_model_cache", {})
     monkeypatch.setattr(model_store, "_reported_index_diagnostics", set())
     monkeypatch.setattr(backtest, "load_model_for", lambda ticker: (_ConstantModel(0.4), ["Close"]))
+    _members_throughout(monkeypatch, tmp_path, "FALL.JK")
 
     result = backtest.backtest_ticker(
         "FALL.JK", _priced_frame("FALL.JK", 120, start=100.0, end=90.0)

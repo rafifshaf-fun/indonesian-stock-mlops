@@ -9,18 +9,19 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Any, List, Optional
 import uvicorn
 from prometheus_fastapi_instrumentator import Instrumentator
-from prometheus_client import Counter, Histogram
+from prometheus_client import REGISTRY, Counter, Histogram
+from prometheus_client.core import GaugeMetricFamily
 from ta.utils import dropna
 from datetime import date, timedelta
 import asyncio
 import traceback
 
 from config import (
-    TICKERS, MLFLOW_EXPERIMENT, FEATURE_FLAGS, get_logger,
+    MLFLOW_EXPERIMENT, FEATURE_FLAGS, get_logger,
 )
 from features import (
     fetch_fundamentals_status, fetch_usdidr, fetch_fred_macro, fetch_bi_rate,
@@ -40,6 +41,8 @@ from features.pipeline import build_features
 # model store is laid out or how a model's columns are discovered.
 from features.schema import FeatureSchemaError, align_to_schema
 from model_store import ModelNotFound, load_model_for, load_model_index
+from universe import get_universe
+from market_calendar import is_trading_day, wib_today
 
 logger = get_logger(__name__)
 
@@ -110,6 +113,24 @@ async def startup_load_index():
             "until scripts/build_model_index.py has been run"
         )
 
+    # The universe is evaluated now, but serving re-evaluates it per request, so
+    # this is a startup report and not a snapshot the API depends on.
+    universe = get_universe()
+    today = wib_today()
+    unmodelled = [t for t in universe.current_members() if t not in _model_index]
+    if unmodelled:
+        logger.warning(
+            "%d current LQ45 member(s) have no trained model and will answer 404 "
+            "until they are trained: %s", len(unmodelled), ", ".join(unmodelled),
+        )
+    stale = universe.review_staleness(today)
+    if stale:
+        logger.warning(
+            "LQ45 membership review is stale: no review recorded on or after %s; "
+            "update data/universe/lq45_reviews.csv",
+            ", ".join(d.isoformat() for d in stale),
+        )
+
     # Warm up cache in background (don't block startup)
     asyncio.create_task(_warmup_model_cache())
     # Also pre-warm prediction cache for fastest-first-hit
@@ -120,7 +141,9 @@ async def _warmup_model_cache():
     """Gradually warm up model cache in background after startup."""
     logger.info("Background model warmup started (%d tickers)", len(_model_index))
     loaded = 0
-    for ticker in list(_model_index)[:10]:  # Top 10 only
+    members = set(get_universe().current_members())
+    warm = [t for t in _model_index if t in members][:10]  # first 10 current members
+    for ticker in warm:
         if ticker in model_cache:
             continue
         try:
@@ -134,13 +157,18 @@ async def _warmup_model_cache():
     logger.info("Background warmup complete: %d models loaded", loaded)
 
 
+#: The most liquid names, warmed first at startup (filtered to current members).
+PREDICTION_WARMUP_PRIORITY = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
+
+
 async def _warmup_prediction_cache():
     """Pre-warm prediction cache for a few key tickers after startup.
 
     Warms only the top 5 most liquid tickers to avoid Yahoo Finance rate limits.
     Remaining tickers are cached on first user request.
     """
-    priority = ["BBCA.JK", "BBRI.JK", "BMRI.JK", "TLKM.JK", "ASII.JK"]
+    members = set(get_universe().current_members())
+    priority = [t for t in PREDICTION_WARMUP_PRIORITY if t in members]
     logger.info("Prediction cache pre-warm started (top %d tickers)...", len(priority))
     warmed = 0
     for ticker in priority:
@@ -369,7 +397,7 @@ def _cache_put(ticker: str, feature_row: pd.Series, schema: list[str],
         with conn:
             conn.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?)",
                          (ticker, str(window), _cache_schema_hash(schema),
-                          str(date.today()), payload))
+                          str(wib_today()), payload))
     finally:
         conn.close()
 
@@ -377,6 +405,10 @@ def _cache_put(ticker: str, feature_row: pd.Series, schema: list[str],
 def _cache_get(ticker: str, schema: list[str],
                window: str = CACHE_WINDOW_DEFAULT) -> pd.Series | None:
     """Return ``ticker``'s cached feature row for today, or ``None``.
+
+    "Today" is the WIB date (:func:`market_calendar.wib_today`) for the write,
+    the read and the ``/cache`` count alike -- the same day membership is judged
+    on.  ``date.today()`` in the UTC container is the previous day until 07:00 WIB.
 
     ``None`` covers every way the cache cannot answer: no entry, an entry from
     another day, another window, or a schema that fingerprints differently from
@@ -400,7 +432,7 @@ def _cache_get(ticker: str, schema: list[str],
         row = conn.execute(
             "SELECT features FROM cache WHERE ticker = ? AND window = ? "
             "AND schema_hash = ? AND date = ?",
-            (ticker, str(window), key, str(date.today())),
+            (ticker, str(window), key, str(wib_today())),
         ).fetchone()
     finally:
         conn.close()
@@ -617,6 +649,48 @@ def refresh_daily_cache():
         _macro_outcomes[today] = f"daily macro cache refresh failed ({type(e).__name__}: {e})"
         logger.warning("Cache refresh failed: %s", e)
 
+def _require_servable(ticker: str) -> None:
+    """Refuse a ticker that is not a current LQ45 member, with the reason why.
+
+    Membership is read per call against the WIB date, so a change dated in the
+    future takes effect in a running API on its effective day.  Called before any
+    cache lookup, model load or network call.
+
+    Raises:
+        HTTPException: ``404`` for a ticker that was never a member, one that has
+            been announced but has not yet started, or one that has left.
+    """
+    uni = get_universe()
+    # Listed in securities.csv but never in a spell is still never a member.
+    if ticker not in uni.all_tickers() or not uni.membership(ticker):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown ticker {ticker}: it has never been an LQ45 member",
+        )
+    if ticker in uni.current_members():
+        return
+    today = wib_today()
+    spells = uni.membership(ticker)
+    future = [s.start for s in spells if s.start > today]
+    if future:
+        raise HTTPException(
+            status_code=404,
+            detail=f"{ticker} joins LQ45 on {min(future).isoformat()}; "
+                   "predictions start then",
+        )
+    last_day = max(s.end for s in spells if s.end is not None)
+    # The removal takes effect on the next trading day; universe validation
+    # guarantees a review row with exactly that effective date.
+    effective = last_day + timedelta(days=1)
+    while not is_trading_day(effective):
+        effective += timedelta(days=1)
+    raise HTTPException(
+        status_code=404,
+        detail=f"{ticker} was last an LQ45 member on {last_day.isoformat()} "
+               f"(removed effective {effective.isoformat()}); predictions stopped",
+    )
+
+
 def load_best_model(ticker: str) -> tuple[Any, list[str]]:
     """Load the model the index maps to ``ticker``, with its feature contract.
 
@@ -648,7 +722,10 @@ def load_best_model(ticker: str) -> tuple[Any, list[str]]:
         # else, so an unmapped ticker used to vanish without a line anywhere.
         # Deliberately not ``error``: no server fault occurred.
         logger.warning("No model mapped to %s: %s", ticker, e)
-        raise HTTPException(status_code=404, detail=f"No model found for {ticker}") from e
+        raise HTTPException(
+            status_code=404,
+            detail=f"{ticker} is an LQ45 member but has no trained model yet",
+        ) from e
     except FeatureSchemaError as e:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
@@ -687,7 +764,10 @@ def load_universe_context():
     Returns:
         ``(raw_ohlcv, ihsg, all_ticker_data)``: the multi-ticker OHLCV frame in
         yfinance ``group_by="ticker"`` layout, the IHSG index frame, and
-        ``{ticker: dropna(raw_ohlcv[ticker])}`` for every configured ticker.
+        ``{ticker: dropna(raw_ohlcv[ticker])}`` for every listed ticker
+        (``get_universe().all_tickers()``) the file carries — ex-members and
+        announced entrants included, because the cross-stock features compare
+        a row with whoever was a member on its date.
 
     Any source that cannot be read degrades to an empty frame/dict with a
     ``warning``, so a missing file yields absent/NaN context columns instead of
@@ -713,7 +793,7 @@ def load_universe_context():
     # Same per-ticker extraction build_feature_set does, so the cross-stock
     # features are computed from identical inputs on both paths.
     all_ticker_data = {}
-    for ticker in TICKERS:
+    for ticker in get_universe().all_tickers():
         try:
             all_ticker_data[ticker] = dropna(raw_ohlcv[ticker].copy())
         except KeyError:
@@ -868,12 +948,14 @@ def build_inference_features(df: pd.DataFrame, ticker: str,
         # and measured on the real universe in task-1.3-report.md.  Without the
         # window the first request per ticker stalls the event loop for ~30 s,
         # because this function is called synchronously from the async handler.
+        # Membership is point-in-time (members on each row's date), the same
+        # universe the training path passes.
         cutoff = featured.index[-CROSS_STOCK_WINDOW_ROWS:][0]
         featured = compute_cross_stock_features(
             featured.loc[cutoff:].copy(),
             ticker,
             {t: d.loc[cutoff:] for t, d in all_ticker_data.items()},
-            TICKERS,
+            get_universe(),
         )
 
     numeric_df = featured.select_dtypes(include=[np.number])
@@ -883,11 +965,27 @@ def build_inference_features(df: pd.DataFrame, ticker: str,
 # API MODELS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def normalise_ticker(text: str) -> str:
+    """``" bbca "`` / ``"BBCA"`` / ``"bbca.jk"`` -> ``"BBCA.JK"``: the universe's spelling."""
+    ticker = str(text).strip().upper()
+    return ticker if ticker.endswith(".JK") else f"{ticker}.JK"
+
+
 class PredictRequest(BaseModel):
     ticker: str
 
+    @field_validator("ticker")
+    @classmethod
+    def _normalise(cls, value: str) -> str:
+        return normalise_ticker(value)
+
 class BatchPredictRequest(BaseModel):
     tickers: List[str]
+
+    @field_validator("tickers")
+    @classmethod
+    def _normalise(cls, value: List[str]) -> List[str]:
+        return [normalise_ticker(t) for t in value]
 
 class PredictResponse(BaseModel):
     ticker: str
@@ -951,7 +1049,8 @@ def root():
 
 @app.get("/tickers")
 def list_tickers():
-    return {"tickers": TICKERS, "count": len(TICKERS)}
+    members = get_universe().current_members()
+    return {"tickers": members, "count": len(members)}
 
 @app.get("/health")
 def health():
@@ -1150,32 +1249,184 @@ def _mark_macro(degraded: list[str], ticker: str, row=None) -> list[str]:
     return degraded
 
 
+def _cache_counts() -> tuple[int, int, int]:
+    """``(tickers cached today, rows stored, current members)`` for ``/cache`` and ``/metrics``.
+
+    Today's *tickers* for the window serving currently uses (R1): one ticker
+    holds one row per (window, schema fingerprint), so a bare COUNT over the
+    table reports a coverage figure no single request path can achieve — after
+    a mid-day retrain that changes a model's columns, the same ticker is two
+    rows and coverage would read ``90/45 (200%)``.  The figure is consumed as
+    "how many of the current members" (the cache panels of
+    monitoring/grafana/dashboards/lq45-prediction-system.json), so it counts
+    distinct tickers, while the row count stays the honest number of what is
+    actually stored.
+    """
+    conn = _get_cache_conn()
+    try:
+        row = conn.execute(
+            "SELECT COUNT(DISTINCT ticker) FROM cache WHERE date = ? AND window = ?",
+            (str(wib_today()), CACHE_WINDOW_DEFAULT),
+        ).fetchone()
+        cached_count = row[0] if row else 0
+        total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
+    finally:
+        conn.close()
+    return cached_count, total, len(get_universe().current_members())
+
+
+class _CacheCollector:
+    """Exposes the ``/cache`` figures as Prometheus gauges, computed at scrape time.
+
+    Grafana's only datasource is Prometheus, so the dashboard's cache panels read
+    these rather than calling ``/cache``.  Sharing ``_cache_counts`` keeps the two
+    from disagreeing.  A failed read yields no samples and logs a ``warning``: the
+    panels then show "No data", never a fabricated zero.
+    """
+
+    _HELP = {
+        "prediction_cache_tickers_today":
+            "Distinct current-window tickers with a cached prediction today",
+        "prediction_cache_entries": "Rows stored in the prediction cache",
+        "lq45_current_members": "Current LQ45 members served by the API",
+    }
+
+    def describe(self):
+        """The metric names, without a query.
+
+        Without this method the auto-describing global ``REGISTRY`` calls
+        ``collect()`` at registration, i.e. at ``import serve``, which opened
+        (and created) ``data/prediction_cache.db`` and loaded the universe.
+        """
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation)
+
+    def collect(self):
+        try:
+            cached_today, total, n_members = _cache_counts()
+        except Exception as exc:
+            logger.warning("Cache gauges omitted from this scrape: %s", exc)
+            return
+        values = {
+            "prediction_cache_tickers_today": cached_today,
+            "prediction_cache_entries": total,
+            "lq45_current_members": n_members,
+        }
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation, value=values[name])
+
+
+try:
+    REGISTRY.register(_CacheCollector())
+except ValueError:
+    pass  # already registered by an earlier import of this module
+
+
+# ── Latest signal per ticker (what the dashboard's signal table reads) ────────
+#
+# The request counters say how many BUY answers were served, which is not what a
+# reader of the dashboard wants: *which* stocks are BUY today and how strongly.
+# Every answered prediction is stored here, one row per ticker (the latest wins),
+# in the cache database so it survives a container restart, and exposed per
+# ticker on /metrics.  ``at`` is the epoch second of the prediction, so a panel
+# can show how old each signal is rather than passing yesterday's off as today's.
+
+_SIGNAL_TABLE = (
+    "CREATE TABLE IF NOT EXISTS latest_signal (ticker TEXT PRIMARY KEY, "
+    "signal TEXT, model_signal TEXT, probability_up REAL, probability_model REAL, "
+    "sentiment REAL, degraded TEXT, at REAL)"
+)
+
+
+def _record_signal(response: "PredictResponse") -> None:
+    """Store ``response`` as its ticker's latest signal; a failure only warns."""
+    try:
+        conn = _get_cache_conn()
+        try:
+            with conn:
+                conn.execute(_SIGNAL_TABLE)
+                conn.execute(
+                    "INSERT OR REPLACE INTO latest_signal VALUES (?,?,?,?,?,?,?,?)",
+                    (response.ticker, response.signal_adjusted or response.signal,
+                     response.signal, response.probability_adjusted,
+                     response.probability_up, response.sentiment_score,
+                     ",".join(response.degraded), time.time()))
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Latest signal for %s not stored: %s", response.ticker, exc)
+
+
+def _latest_signals() -> list[tuple]:
+    """Stored signals of the *current* members: an ex-member has no signal."""
+    members = set(get_universe().current_members())
+    conn = _get_cache_conn()
+    try:
+        conn.execute(_SIGNAL_TABLE)
+        rows = conn.execute(
+            "SELECT ticker, signal, model_signal, probability_up, probability_model, "
+            "sentiment, degraded, at FROM latest_signal ORDER BY ticker").fetchall()
+    finally:
+        conn.close()
+    return [row for row in rows if row[0] in members]
+
+
+class _SignalCollector:
+    """One gauge sample per current member with a stored signal, labelled for a table.
+
+    Every family carries the same labels, so Grafana can merge the four queries
+    into one row per ticker.  ``degraded`` is ``none`` rather than empty, because
+    an empty label is indistinguishable from an absent one in PromQL.
+    """
+
+    _HELP = {
+        "lq45_signal_probability_up":
+            "Latest final P(up) per ticker, after the sentiment overlay",
+        "lq45_signal_model_probability_up": "Latest model P(up) per ticker, before sentiment",
+        "lq45_signal_sentiment": "News sentiment score used by the latest signal",
+        "lq45_signal_timestamp_seconds": "When the latest signal was predicted (epoch s)",
+    }
+    _LABELS = ["ticker", "name", "sector", "signal", "model_signal", "degraded"]
+
+    def describe(self):
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation, labels=self._LABELS)
+
+    def collect(self):
+        try:
+            rows = _latest_signals()
+            uni = get_universe()
+        except Exception as exc:
+            logger.warning("Signal gauges omitted from this scrape: %s", exc)
+            return
+        families = {name: GaugeMetricFamily(name, doc, labels=self._LABELS)
+                    for name, doc in self._HELP.items()}
+        for ticker, signal, model_signal, p_final, p_model, sentiment, degraded, at in rows:
+            labels = [ticker, uni.name_of(ticker) or ticker, uni.sector_of(ticker) or "",
+                      signal, model_signal, degraded or "none"]
+            families["lq45_signal_probability_up"].add_metric(labels, p_final)
+            families["lq45_signal_model_probability_up"].add_metric(labels, p_model)
+            families["lq45_signal_sentiment"].add_metric(labels, sentiment)
+            families["lq45_signal_timestamp_seconds"].add_metric(labels, at)
+        yield from families.values()
+
+
+try:
+    REGISTRY.register(_SignalCollector())
+except ValueError:
+    pass
+
+
 @app.get("/cache")
 def cache_status():
     """Show prediction cache status."""
-    conn = _get_cache_conn()
-    today = str(date.today())
-    # Today's *tickers* for the window serving currently uses (R1): one ticker
-    # holds one row per (window, schema fingerprint), so a bare COUNT over the
-    # table reports a coverage figure no single request path can achieve — after
-    # a mid-day retrain that changes a model's columns, the same ticker is two
-    # rows and ``coverage`` would read ``90/45 (200%)``.  The figure is consumed
-    # as "how many of the 45 tickers" (see
-    # monitoring/indonesian_stock_dashboard_v3.json), so it counts distinct
-    # tickers, while ``total_cached`` below stays the honest row count of what is
-    # actually stored.
-    row = conn.execute(
-        "SELECT COUNT(DISTINCT ticker) FROM cache WHERE date = ? AND window = ?",
-        (today, CACHE_WINDOW_DEFAULT),
-    ).fetchone()
-    cached_count = row[0] if row else 0
-    total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
-    conn.close()
+    cached_count, total, n_members = _cache_counts()
+    percent = cached_count * 100 // n_members if n_members else 0
     return {
         "cached_today": cached_count,
         "total_cached": total,
-        "total_tickers": len(TICKERS),
-        "coverage": f"{cached_count}/{len(TICKERS)} ({cached_count*100//len(TICKERS)}%)",
+        "total_tickers": n_members,
+        "coverage": f"{cached_count}/{n_members} ({percent}%)",
     }
 
 @app.post("/predict", response_model=PredictResponse)
@@ -1186,6 +1437,9 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
     On cache miss, downloads data + computes features (~5-15s).
     """
     try:
+        # 0. Membership first: before the cache, a model load or any network call.
+        _require_servable(request.ticker)
+
         # 1. Trigger background cache refresh
         background_tasks.add_task(refresh_daily_cache)
 
@@ -1241,7 +1495,7 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
             # distribution, which nothing here stores (R5).  The fields are kept
             # for compatibility and the README now says plainly that they are not
             # computed; wiring them is a separate, tested change.
-            return PredictResponse(
+            response = PredictResponse(
                 ticker=request.ticker, prediction=prediction,
                 probability_up=round(probability, 4), signal=signal,
                 sentiment_score=overlay["sentiment_score"],
@@ -1263,6 +1517,8 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
                     request.ticker, cached_row,
                 ),
             )
+            _record_signal(response)
+            return response
 
         # ── Slow path: full pipeline (download + features + cache) ──────
         logger.info("Cache MISS for %s — running full pipeline", request.ticker)
@@ -1322,7 +1578,7 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
         PREDICTION_COUNTER.labels(ticker=request.ticker, signal=signal).inc()
         CONFIDENCE_HISTOGRAM.labels(ticker=request.ticker).observe(probability)
 
-        return PredictResponse(
+        response = PredictResponse(
             ticker=request.ticker,
             prediction=prediction,
             probability_up=round(probability, 4),
@@ -1339,6 +1595,8 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
                 request.ticker,
             ),
         )
+        _record_signal(response)
+        return response
 
     except HTTPException:
         raise
@@ -1362,6 +1620,9 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
     async def predict_single(ticker: str) -> PredictResponse:
         """Predict for one ticker (used with asyncio.gather)."""
         try:
+            # Before the download: a refused ticker costs no network call, and
+            # its 404 fails the whole batch (all-or-nothing, as for any HTTPException).
+            _require_servable(ticker)
             df = await asyncio.to_thread(
                 yf.download, ticker, period="250d", auto_adjust=True, progress=False
             )
@@ -1393,7 +1654,7 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
             PREDICTION_COUNTER.labels(ticker=ticker, signal=signal).inc()
             CONFIDENCE_HISTOGRAM.labels(ticker=ticker).observe(probability)
 
-            return PredictResponse(
+            response = PredictResponse(
                 ticker=ticker,
                 prediction=prediction,
                 probability_up=round(probability, 4),
@@ -1410,6 +1671,8 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
                     ticker,
                 ),
             )
+            _record_signal(response)
+            return response
         except HTTPException:
             raise
         except Exception as e:
@@ -1424,6 +1687,12 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
                 status_code=502,
                 detail=f"Prediction failed for {ticker}: {e}",
             ) from e
+
+    # Refuse the whole batch before any task starts: gather would otherwise let
+    # servable siblings reach yf.download before the refused item raised.  The
+    # 404 names the first refused ticker in request order.
+    for ticker in request.tickers:
+        _require_servable(ticker)
 
     tasks = [predict_single(t) for t in request.tickers]
     results = await asyncio.gather(*tasks, return_exceptions=False)

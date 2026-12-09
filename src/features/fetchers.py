@@ -314,7 +314,7 @@ def fetch_google_trends(ticker: str, start: str, end: str) -> pd.Series:
 def fetch_news_sentiment(ticker: str) -> float:
     """Get VADER sentiment score for a ticker from news headlines.
 
-    Uses NewsAPI (if NEWSAPI_KEY is set) + VADER sentiment analysis.
+    Uses newsdata.io (if NEWSAPI_KEY is set) + VADER sentiment analysis.
     Falls back to 0.0 if unavailable or on error.
 
     A float cannot say *why* it is 0.0, so this function cannot report a

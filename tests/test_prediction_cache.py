@@ -61,6 +61,10 @@ def cache_db(tmp_path, monkeypatch):
 
     path = tmp_path / "prediction_cache.db"
     monkeypatch.setattr(serve, "PRED_CACHE_DB", str(path))
+    # The cache's day, frozen for the test: a test that wrote a row before
+    # midnight and read it after would otherwise see a miss.
+    today = serve.wib_today()
+    monkeypatch.setattr(serve, "wib_today", lambda: today)
     return path
 
 
@@ -323,7 +327,7 @@ def test_a_row_from_another_day_is_a_miss(cache_db):
 
         # Direction 2: the identical row, dated today, is served — so the miss
         # above is the date predicate and not a fingerprint or shape rejection.
-        conn.execute("UPDATE cache SET date = ?", (str(date.today()),))
+        conn.execute("UPDATE cache SET date = ?", (str(serve.wib_today()),))
         conn.commit()
     finally:
         conn.close()
@@ -429,7 +433,7 @@ def test_a_reordered_cache_table_is_migrated_not_accepted(cache_db):
     assert ticker == "BBCA.JK"
     assert window == serve.CACHE_WINDOW_DEFAULT
     assert schema_hash == serve._cache_schema_hash(["rsi"])
-    assert dated == str(date.today())
+    assert dated == str(serve.wib_today())
     assert json.loads(features) == {"rsi": 1.0}
 
 
@@ -487,7 +491,7 @@ def test_a_non_numeric_stored_value_is_a_miss_not_an_exception(cache_db, caplog)
             "INSERT OR REPLACE INTO cache "
             "(ticker, window, schema_hash, date, features) VALUES (?, ?, ?, ?, ?)",
             ("BBCA.JK", serve.CACHE_WINDOW_DEFAULT, serve._cache_schema_hash(SCHEMA),
-             str(date.today()), json.dumps({"volatility_20d": 9.0, "rsi": "abc"})),
+             str(serve.wib_today()), json.dumps({"volatility_20d": 9.0, "rsi": "abc"})),
         )
         conn.commit()
     finally:
@@ -575,12 +579,12 @@ def test_coverage_cannot_exceed_the_universe(cache_db):
 
     Two schema fingerprints for the same ticker are two rows and one cached
     ticker.  Counting rows would report ``90/45 (200%)`` for a fully cached
-    universe — and ``monitoring/indonesian_stock_dashboard_v3.json`` reads this
+    universe — and ``monitoring/grafana/dashboards/lq45-prediction-system.json`` reads this
     figure as "how many of the 45 tickers".
     """
     import serve
 
-    universe = list(serve.TICKERS)
+    universe = serve.get_universe().current_members()
     assert len(universe) == 45, len(universe)
 
     first = ["rsi"]
@@ -598,3 +602,25 @@ def test_coverage_cannot_exceed_the_universe(cache_db):
     assert status["coverage"] == f"{len(universe)}/{len(universe)} (100%)", status
     percent = int(status["coverage"].split("(")[1].rstrip("%)"))
     assert percent <= 100, status
+
+
+def test_the_cache_day_is_the_wib_date(cache_db, monkeypatch):
+    """Write, read and the coverage count all use the WIB date membership uses.
+
+    The container's clock is UTC, so ``date.today()`` there is the previous day
+    for the first seven hours of every WIB day: rows were written under one day
+    while membership was judged on the next.
+    """
+    import serve
+
+    monkeypatch.setattr(serve, "wib_today", lambda: date(2030, 1, 2))
+    serve._cache_put("BBCA.JK", pd.Series({"rsi": 1.0}), ["rsi"],
+                     serve.CACHE_WINDOW_DEFAULT)
+    conn = sqlite3.connect(str(cache_db))
+    try:
+        (dated,) = conn.execute("SELECT date FROM cache").fetchone()
+    finally:
+        conn.close()
+    assert dated == "2030-01-02"
+    assert serve._cache_get("BBCA.JK", ["rsi"], serve.CACHE_WINDOW_DEFAULT) is not None
+    assert serve._cache_counts()[0] == 1

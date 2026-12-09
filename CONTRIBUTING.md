@@ -44,7 +44,7 @@ src/features/     Modular feature engineering — each submodule handles one cat
 src/serve.py      FastAPI server — prediction endpoints + sentiment overlay
 src/train.py      XGBoost training — per-ticker models + Optuna tuning
 src/backtest.py   Walk-forward backtesting engine
-src/config.py     Single source of truth — tickers, sectors, feature flags, paths
+src/config.py     Feature flags, paths; tickers come from data/universe/ via src/universe.py
 cli.py            Unified CLI — predict, backtest, sentiment, train, serve
 ```
 
@@ -92,7 +92,7 @@ python cli.py sentiment BBCA.JK
 2. **Build features**: Run via `build_feature_set()` in `src/features/pipeline.py`
 3. **Train models**: `python src/train.py` or `python cli.py train`
 4. **Build index**: `python scripts/build_model_index.py`
-5. **Backtest**: `python src/backtest.py`
+5. **Backtest**: `python src/backtest.py --start 2025-06-16 --end 2026-06-12` (`--start` is required and must be on or after 2019-08-01)
 6. **Deploy**: `docker compose up -d api`
 
 ## Docker Notes
