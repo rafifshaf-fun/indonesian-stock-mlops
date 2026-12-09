@@ -44,7 +44,7 @@ src/features/     Modular feature engineering — each submodule handles one cat
 src/serve.py      FastAPI server — prediction endpoints + sentiment overlay
 src/train.py      XGBoost training — per-ticker models + Optuna tuning
 src/backtest.py   Walk-forward backtesting engine
-src/config.py     Single source of truth — tickers, sectors, feature flags, paths
+src/config.py     Feature flags, paths; tickers come from data/universe/ via src/universe.py
 cli.py            Unified CLI — predict, backtest, sentiment, train, serve
 ```
 

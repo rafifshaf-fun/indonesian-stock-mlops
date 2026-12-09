@@ -322,7 +322,7 @@ def build_parser():
     p_train = sub.add_parser("train", help="Train models")
     p_train.add_argument("--ticker", type=str, help="Single ticker")
     p_train.add_argument("--tune", action="store_true", help="Enable Optuna hyperparameter tuning")
-    p_train.add_argument("--tune-all", action="store_true", help="Tune all 45 tickers (slow!)")
+    p_train.add_argument("--tune-all", action="store_true", help="No effect: not forwarded to train.py (--tune covers the top-10 tickers)")
     p_train.add_argument("--parallel", action="store_true", help="Parallel training (~4x faster)")
 
     # serve
@@ -332,7 +332,7 @@ def build_parser():
     p_status = sub.add_parser("status", help="Check API server health")
 
     # list
-    p_list = sub.add_parser("list", help="List all tickers by sector")
+    p_list = sub.add_parser("list", help="List current LQ45 members with sector and membership start")
 
     return parser
 

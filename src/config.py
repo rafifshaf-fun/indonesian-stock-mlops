@@ -1,6 +1,6 @@
 """
 Central configuration for the Indonesian Stock MLOps Pipeline.
-Single source of truth for tickers, sectors, paths, and feature flags.
+Paths and feature flags. Tickers and sectors come from data/universe/ via universe.py.
 """
 
 # ── LQ45 universe (derived; data/universe/ is the source of truth) ────────────

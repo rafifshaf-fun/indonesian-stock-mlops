@@ -12,6 +12,7 @@ data/prediction_cache.db
 mlflow.db
 mlruns/**/artifacts/
 mlruns/1/models.broken-*/
+mlruns/holdout-*/
 app/
 __pycache__/
 *.pyc

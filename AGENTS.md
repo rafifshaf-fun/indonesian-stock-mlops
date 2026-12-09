@@ -25,9 +25,16 @@ Python 3.11, local venv at `venv/`.
   → `docker compose up -d --force-recreate api` → `python scripts/seed_metrics.py`.
 - Universe change: run `python scripts/update_universe.py --effective D --announced D --source REF
   [--remove T] [--add T:SECTOR[:NAME]] | --no-change` **at announcement**, not on the effective day;
-  it validates before writing (exit 2 bad arguments, 3 validation failed, nothing written). Then the
+  it validates before writing (exit 2 bad arguments, 3 validation failed, nothing written; exit 4
+  a rename into place failed part-way, e.g. a CSV open in Excel: it prints which files were and were
+  not replaced, and `git checkout -- data/universe/` restores them before a re-run). Then the
   weekly-retrain chain: ingest → features → `train.py --parallel` → `build_model_index.py` →
-  `--force-recreate api`. Serving switches on the effective day by itself.
+  `--force-recreate api`. Serving switches membership on the effective day by itself, with no
+  restart: `universe.get_universe()` stats the three CSVs on every call and reloads when one
+  changes; an edit that does not validate keeps the previous universe in service and logs one
+  `error`. A new entrant's model still needs the retrain chain (the model index loads at startup).
+  `config.TICKERS`/`SECTORS`/`TICKER_SEARCH_TERMS` are import-time snapshots; no long-running
+  path reads them.
 - Validate the compose file with `docker compose config --quiet`.
 
 ## Layout
@@ -68,8 +75,11 @@ Python 3.11, local venv at `venv/`.
   `pipeline.engineer_features_for_ticker`, and a call in
   `serve.build_inference_features`, plus an export from `src/features/__init__.py`.
   A feature flag by itself does nothing.
-- `build_feature_set(mode=...)`: `ci` skips `news_sentiment`, `volume_profile`
-  and `google_trends` and writes the CSV; `full` writes the parquet.
+- `build_feature_set(mode=...)`: `ci` skips `volume_profile` and `google_trends` and
+  writes the CSV; `full` writes the parquet. Neither mode fetches news sentiment: the
+  `news_sentiment` column is 0.0 in every feature build (newsdata.io serves only current
+  headlines, so one score would be pasted over the whole history, and no model schema uses
+  the column), and a full build logs that once. Only serving fetches sentiment.
   `scripts/ci_features.py` always uses `mode='ci'`.
 - Every external API call is wrapped in try/except with a safe default; a
   sentiment failure must never block a prediction (`serve.py` sentiment overlay)
@@ -86,8 +96,16 @@ Python 3.11, local venv at `venv/`.
   raises for none of them. An `except` around it is dead code — that was F8. The
   reason is one distinct string per mode, so a 429 is not reported as a dead key.
   News comes from newsdata.io (`NEWSAPI_KEY` holds its key, sent in the `X-ACCESS-KEY`
-  header): one request per ticker per 6-hour cache window, against a free plan of 200
-  credits/day and 30 requests per 15 minutes; a 429 is told apart by `results.code`.
+  header), against a free plan of 200 credits/day and 30 requests per 15 minutes; a 429 is
+  told apart by `results.code`. A process-wide limiter sends at most 30 requests per rolling
+  15 minutes; past it the request is not sent and the reason says "local newsdata.io budget
+  … used; not sent". `data/sentiment/` is shared by host runs and the container, so it
+  caches only results true for both: successes, "no articles" and spent daily credits for
+  6 hours; every other endpoint failure (rate limit, request exception, 5xx, bad JSON,
+  rejected key or request) for 15 minutes, or `Retry-After`; never `NEWSAPI_KEY is not set`,
+  a missing `vaderSentiment` or the local budget. Stamps are timezone-aware UTC (a naive
+  stamp is expired), and a failure replayed from the cache reads
+  `cached since HH:MM UTC: <reason>`.
   "Omitted" means the argument was *not passed*: `build_features`'s
   `google_trend`, `vp_features` and `idx_fundamentals` default to the sentinel
   `features.pipeline._NOT_SUPPLIED`, so an explicit `None` — a deliberate
@@ -171,7 +189,8 @@ Python 3.11, local venv at `venv/`.
   commit SHA. `mlflow.db` is untracked, so experiment history is local or Docker-only.
 - The `api` container bind-mounts the repo root to `/app`, so it executes host
   code and reads host `data/` and `mlruns/`. Code changes need no image rebuild;
-  model-index changes need a container restart.
+  model-index changes need a container restart; dependency changes
+  (`requirements-docker.txt`) need an image rebuild: `docker compose build api`.
 - `pip install -r requirements.txt` does **not** install `vaderSentiment` or
   `nltk`; the image uses `requirements-docker.txt`, which does, and CI installs
   both ad hoc. Sentiment degrades to a 0.0 score in a plain venv — visible now

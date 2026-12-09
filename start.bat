@@ -77,7 +77,7 @@ if "%user_choice%"=="2" (
 
 if "%user_choice%"=="3" (
     echo === FULL RETRAIN ^(All features^) ===
-    echo This fetches intraday data for every current member ^(~15-20 min^).
+    echo This fetches intraday data for every listed ticker, ex-members included ^(~15-20 min^).
     echo Step 1: Fetching stock data + IHSG...
     python src/ingest.py
 
