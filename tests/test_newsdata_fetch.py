@@ -209,3 +209,159 @@ def test_key_never_appears_in_logs(news, monkeypatch, caplog):
         _serve(monkeypatch, *responses)
         news._fetch_news_with_reason("BBCA.JK")
     assert KEY not in caplog.text
+
+
+# ── What the sentiment cache keeps, and for how long (I2) ───────────────────
+
+import json  # noqa: E402
+import threading  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+T0 = datetime(2026, 12, 10, 2, 30, tzinfo=timezone.utc)
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """The module's UTC clock, frozen at ``T0`` and advanced by hand."""
+    now = {"t": T0}
+    monkeypatch.setattr(news_sentiment, "_utcnow", lambda: now["t"])
+
+    def advance(**delta):
+        now["t"] = now["t"] + timedelta(**delta)
+
+    return advance
+
+
+def _cache_file(news, ticker="BBCA.JK"):
+    return os.path.join(news.CACHE_DIR, f"{ticker}.json")
+
+
+def test_a_missing_key_is_never_cached(news, monkeypatch, clock):
+    monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "")
+    result = news.get_ticker_sentiment("BBCA.JK")
+    assert result["reason"] == "NEWSAPI_KEY is not set"
+    assert not os.path.exists(_cache_file(news))
+
+
+def test_a_missing_vader_is_never_cached(news, monkeypatch, clock):
+    monkeypatch.setattr(news_sentiment, "VADER_AVAILABLE", False)
+    _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    assert news.get_ticker_sentiment("BBCA.JK")["reason"] == "vaderSentiment is not installed"
+    assert not os.path.exists(_cache_file(news))
+
+
+def test_a_cached_entry_is_stamped_in_utc(news, monkeypatch, clock):
+    _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    news.get_ticker_sentiment("BBCA.JK")
+    with open(_cache_file(news)) as fh:
+        stored = json.load(fh)
+    stamp = datetime.fromisoformat(stored["cached_at"])
+    assert stamp.utcoffset() == timedelta(0)
+    assert stamp == T0
+
+
+@pytest.mark.parametrize("response, kept_minutes", [
+    (_Resp(503, bad_json=True), 15),
+    (ConnectionError("refused"), 15),
+    (_Resp(200, bad_json=True), 15),
+    (_Resp(429, _err("RateLimitExceeded")), 15),
+    (_Resp(429, _err("RateLimitExceeded"), headers={"Retry-After": "120"}), 2),
+])
+def test_a_transient_failure_is_cached_briefly(news, monkeypatch, clock, response, kept_minutes):
+    calls = _serve(monkeypatch, response)
+    first = news.get_ticker_sentiment("BBCA.JK")
+    assert first["available"] is False
+
+    clock(minutes=kept_minutes, seconds=-1)
+    again = news.get_ticker_sentiment("BBCA.JK")
+    assert len(calls) == 1, "replayed from the cache inside its lifetime"
+    assert again["reason"] == f"cached since 02:30 UTC: {first['reason']}"
+
+    clock(seconds=2)
+    _serve(monkeypatch, _Resp(200, _ok({"title": "recovered"})))
+    fresh = news.get_ticker_sentiment("BBCA.JK")
+    assert fresh["available"] is True and fresh["reason"] is None
+
+
+@pytest.mark.parametrize("response, available", [
+    (_Resp(200, _ok({"title": "x"})), True),
+    (_Resp(200, _ok()), False),                                  # no articles
+    (_Resp(429, _err("ApiLimitExceeded")), False),               # credits exhausted
+])
+def test_successes_no_articles_and_spent_credits_are_kept_six_hours(
+        news, monkeypatch, clock, response, available):
+    calls = _serve(monkeypatch, response)
+    assert news.get_ticker_sentiment("BBCA.JK")["available"] is available
+    clock(hours=6, seconds=-1)
+    news.get_ticker_sentiment("BBCA.JK")
+    assert len(calls) == 1
+    clock(seconds=2)
+    news.get_ticker_sentiment("BBCA.JK")
+    assert len(calls) == 2
+
+
+def test_a_cached_success_is_served_without_a_prefix(news, monkeypatch, clock):
+    _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    news.get_ticker_sentiment("BBCA.JK")
+    clock(minutes=5)
+    again = news.get_ticker_sentiment("BBCA.JK")
+    assert again["available"] is True and again["reason"] is None
+
+
+def test_a_naive_timestamp_from_an_older_writer_is_treated_as_expired(news, monkeypatch, clock):
+    os.makedirs(news.CACHE_DIR, exist_ok=True)
+    # A host in WIB wrote local wall-clock time; read as UTC it is 7 hours ahead.
+    naive = (T0 + timedelta(hours=7)).replace(tzinfo=None).isoformat()
+    with open(_cache_file(news), "w") as fh:
+        json.dump({"ticker": "BBCA.JK", "sentiment_score": 0.0, "n_articles": 0,
+                   "n_headlines": 0, "available": False, "reason": "NEWSAPI_KEY is not set",
+                   "cached_at": naive}, fh)
+    calls = _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    result = news.get_ticker_sentiment("BBCA.JK")
+    assert len(calls) == 1 and result["available"] is True
+
+
+# ── A process-wide request budget under the free plan's limit (I3) ──────────
+
+def _budget(news, monkeypatch):
+    now = {"t": 1000.0}
+    budget = news._RequestBudget(30, 15 * 60, clock=lambda: now["t"])
+    monkeypatch.setattr(news, "_NEWS_BUDGET", budget)
+    return now
+
+
+def test_the_31st_request_in_15_minutes_is_not_sent(news, monkeypatch, clock):
+    now = _budget(news, monkeypatch)
+    calls = _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    for _ in range(30):
+        assert news._fetch_news_with_reason("BBCA.JK")[1] is None
+    texts, reason = news._fetch_news_with_reason("BBCA.JK")
+    assert len(calls) == 30
+    assert texts == []
+    assert reason == ("local newsdata.io budget of 30 requests per 15 minutes used; "
+                      "not sent")
+    now["t"] += 15 * 60
+    assert news._fetch_news_with_reason("BBCA.JK")[1] is None
+    assert len(calls) == 31
+
+
+def test_an_unsent_request_is_not_cached(news, monkeypatch, clock):
+    _budget(news, monkeypatch)
+    _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    for _ in range(30):
+        news._fetch_news_with_reason("BBCA.JK")
+    result = news.get_ticker_sentiment("BBRI.JK")
+    assert result["available"] is False and "budget" in result["reason"]
+    assert not os.path.exists(_cache_file(news, "BBRI.JK"))
+
+
+def test_the_budget_holds_under_concurrent_callers(news, monkeypatch, clock):
+    _budget(news, monkeypatch)
+    calls = _serve(monkeypatch, _Resp(200, _ok({"title": "x"})))
+    threads = [threading.Thread(target=lambda: [news._fetch_news_with_reason("BBCA.JK")
+                                                for _ in range(10)]) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(calls) == 30

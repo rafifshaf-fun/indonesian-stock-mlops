@@ -30,6 +30,7 @@ Fixture contracts (consumed by this task and by later tasks in the rescue):
 from __future__ import annotations
 
 import pathlib
+import sys
 
 import numpy as np
 import pandas as pd
@@ -156,3 +157,19 @@ def tmp_model_dir(tmp_path: pathlib.Path) -> pathlib.Path:
         "tmp_model_dir must not be inside the tracked mlruns/ tree"
     )
     return model_dir
+
+
+@pytest.fixture(autouse=True)
+def _fresh_newsdata_budget():
+    """Every test starts with an unused newsdata.io request budget.
+
+    ``news_sentiment`` limits this process to 30 requests per 15 minutes, and the
+    suite sends far more than that to stubbed endpoints; without a reset, a test
+    late in the run would see the local-budget reason instead of the response it
+    stubbed.  Looked up in ``sys.modules`` so this file still imports nothing
+    from the application.
+    """
+    module = sys.modules.get("news_sentiment")
+    if module is not None and hasattr(module, "_reset_news_budget"):
+        module._reset_news_budget()
+    yield

@@ -187,7 +187,8 @@ def build_features(df, ticker, *, fundamentals, usdidr, fred_macro, bi_rate,
             features are applied by build_feature_set once every ticker has been
             engineered, because the sector/breadth columns need the full frame.
         news_sentiment: Sentiment score to store (used when the flag is on and
-            mode is not 'ci'; otherwise the column is 0.0).  This keeps its
+            mode is not 'ci'; otherwise the column is 0.0).  Only serving
+            passes a fetched score; the training wrapper always passes 0.0.  This keeps its
             ``0.0`` default deliberately: it is the value the column always
             carries, and the visibility of a *failed* sentiment fetch belongs to
             the serving overlay (``PredictResponse.degraded``), not here.
@@ -357,10 +358,14 @@ def engineer_features_for_ticker(df, ticker, fundamentals, usdidr, fred_macro,
     if len(dropna(df[ticker].copy())) < 50:
         return None
 
-    # ── News Sentiment ───────────────────────────────────────────────────
+    # ── News Sentiment: not fetched for training ─────────────────────────
+    # The column is written as 0.0 in every mode, exactly as ``ci`` always did.
+    # newsdata.io returns only *current* headlines, so the one score a build
+    # could fetch was pasted over the ticker's entire history; no model schema
+    # uses the column, and 83 fetches per build overran the free plan's 30
+    # requests per 15 minutes.  Serving still fetches it per request
+    # (``serve.build_inference_features`` and the sentiment overlay).
     news_sentiment = 0.0
-    if FEATURE_FLAGS.get("news_sentiment", True) and mode != "ci":
-        news_sentiment = fetch_news_sentiment(ticker)
 
     # ── Volume Profile (skip in CI mode) ─────────────────────────────────
     vp_features = {}
@@ -405,6 +410,13 @@ def build_feature_set(raw_path: str, output_path: str, tickers: list,
         mode: 'full', 'incremental', or 'ci'
     """
     universe = get_universe()
+    if FEATURE_FLAGS.get("news_sentiment", True) and mode != "ci":
+        logger.info(
+            "news_sentiment is not fetched for feature builds: newsdata.io serves "
+            "only current headlines, so one score would be pasted over every "
+            "historical row, and no model schema uses the column. It is written "
+            "as 0.0; serving fetches sentiment per request."
+        )
     df = load_data(raw_path)
     start = str(df.index.min().date())
     end = str(df.index.max().date())
