@@ -106,6 +106,11 @@ def build_index() -> int:
     client = mlflow.tracking.MlflowClient()
 
     entries: dict[str, str] = {}
+    # Training never prunes a logged-model folder, so a retrained ticker has one
+    # folder per generation.  Folder names are random ids, so the sorted scan
+    # order says nothing about age: keep the folder whose MLmodel records the
+    # latest ``utc_time_created`` (an undated folder counts as the oldest).
+    created_at: dict[str, str] = {}
     unresolved: list[tuple[str, str]] = []
     errors = 0
     total = 0
@@ -117,9 +122,12 @@ def build_index() -> int:
 
         total += 1
         run_id = ""
+        created = ""
         try:
             with open(mlmodel_file, encoding="utf-8") as handle:
-                run_id = (yaml.safe_load(handle) or {}).get("run_id", "") or ""
+                mlmodel = yaml.safe_load(handle) or {}
+            run_id = mlmodel.get("run_id", "") or ""
+            created = str(mlmodel.get("utc_time_created", "") or "")
             ticker = ticker_from_run(client, run_id) if run_id else ""
             if not ticker:
                 reason = (
@@ -140,7 +148,9 @@ def build_index() -> int:
             reason = f"MLflow could not be read for run {run_id or '<none>'}: {exc}"
 
         if ticker:
-            entries[ticker] = folder
+            if ticker not in entries or created > created_at[ticker]:
+                entries[ticker] = folder
+                created_at[ticker] = created
             continue
 
         unresolved.append((folder, reason))

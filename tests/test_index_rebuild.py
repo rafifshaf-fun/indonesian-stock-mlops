@@ -91,11 +91,15 @@ class _FakeClient:
         raise RuntimeError(f"Run with id={run_id} not found")
 
 
-def _logged_model(root: pathlib.Path, folder: str, run_id: str) -> None:
+def _logged_model(root: pathlib.Path, folder: str, run_id: str,
+                  created: str | None = None) -> None:
     """A logged-model folder exactly as MLflow lays one out."""
     artifacts = root / folder / "artifacts"
     artifacts.mkdir(parents=True)
-    (artifacts / "MLmodel").write_text(f"run_id: {run_id}\n", encoding="utf-8")
+    text = f"run_id: {run_id}\n"
+    if created is not None:
+        text += f"utc_time_created: '{created}'\n"
+    (artifacts / "MLmodel").write_text(text, encoding="utf-8")
 
 
 # The synthetic universe: A leaves after 2026-01-09, D joins on 2026-01-12, B and C
@@ -239,6 +243,29 @@ def test_an_ex_member_model_stays_in_the_index(rebuild, monkeypatch, tmp_path):
     assert rebuild.build_index() == 0
 
     assert set(_index(tmp_path)) == {"A.JK", "B.JK", "C.JK", "D.JK"}
+
+
+def test_a_retrained_ticker_maps_to_its_newest_model(rebuild, monkeypatch, tmp_path):
+    """Training never prunes folders, so a retrained ticker has two; the newer wins.
+
+    Folder names are random ids, so the older model can sort last.  The rebuild
+    used to keep whichever folder the sorted scan met last, which on 2026-12-09
+    left 31 of 81 tickers on the October models after a full retrain.  A folder
+    whose MLmodel records no creation time counts as the oldest.
+    """
+    _logged_model(tmp_path, "m-aaaa", "run-new", "2026-12-09 14:58:51.153126")
+    _logged_model(tmp_path, "m-zzzz", "run-old", "2026-10-14 03:12:07.000001")
+    _logged_model(tmp_path, "m-yyyy", "run-undated")
+    _logged_model(tmp_path, "m-cccc", "run-c", "2026-12-09 15:00:00.000000")
+    _logged_model(tmp_path, "m-dddd", "run-d", "2026-12-09 15:00:01.000000")
+    _install_client(monkeypatch, rebuild, {
+        "run-new": "B.JK", "run-old": "B.JK", "run-undated": "B.JK",
+        "run-c": "C.JK", "run-d": "D.JK",
+    })
+
+    assert rebuild.build_index() == 0
+
+    assert _index(tmp_path)["B.JK"] == "m-aaaa"
 
 
 def test_a_member_without_a_model_fails_the_rebuild(
