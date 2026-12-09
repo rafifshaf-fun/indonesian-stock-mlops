@@ -92,7 +92,7 @@ python cli.py sentiment BBCA.JK
 2. **Build features**: Run via `build_feature_set()` in `src/features/pipeline.py`
 3. **Train models**: `python src/train.py` or `python cli.py train`
 4. **Build index**: `python scripts/build_model_index.py`
-5. **Backtest**: `python src/backtest.py`
+5. **Backtest**: `python src/backtest.py --start 2025-06-16 --end 2026-06-12` (`--start` is required and must be on or after 2019-08-01)
 6. **Deploy**: `docker compose up -d api`
 
 ## Docker Notes

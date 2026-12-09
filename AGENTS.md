@@ -23,6 +23,11 @@ Python 3.11, local venv at `venv/`.
   `python src/train.py --parallel --features data/processed/features.csv`
   → `python scripts/build_model_index.py`
   → `docker compose up -d --force-recreate api` → `python scripts/seed_metrics.py`.
+- Universe change: run `python scripts/update_universe.py --effective D --announced D --source REF
+  [--remove T] [--add T:SECTOR[:NAME]] | --no-change` **at announcement**, not on the effective day;
+  it validates before writing (exit 2 bad arguments, 3 validation failed, nothing written). Then the
+  weekly-retrain chain: ingest → features → `train.py --parallel` → `build_model_index.py` →
+  `--force-recreate api`. Serving switches on the effective day by itself.
 - Validate the compose file with `docker compose config --quiet`.
 
 ## Layout

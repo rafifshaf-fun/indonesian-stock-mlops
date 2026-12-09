@@ -192,6 +192,19 @@ docker compose up -d --force-recreate api
 python scripts/seed_metrics.py
 ```
 
+### 6. LQ45 Review (when IDX announces a change)
+```bash
+# A swap: closes the leaving spell the trading day before --effective, opens the new one
+python scripts/update_universe.py --effective 2027-02-02 --announced 2027-01-27 \
+    --source "<IDX announcement ref>" --remove XXXX --add YYYY:consumer --add ZZZZ:banking
+
+# A review that changed nothing
+python scripts/update_universe.py --effective 2027-02-02 --announced 2027-01-27 \
+    --source "<ref>" --no-change
+```
+Run it at announcement; it validates before writing and then prints the retrain steps.
+Serving switches to the new members on the effective day without a restart.
+
 ---
 
 ## 🌐 Service URLs
