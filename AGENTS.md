@@ -72,6 +72,15 @@ Python 3.11, local venv at `venv/`.
   `prediction_cache_tickers_today`, `prediction_cache_entries` and
   `lq45_current_members` gauges from the API's `/metrics` (Prometheus is the only
   datasource). The JSON files directly under `monitoring/` are not loaded.
+  Its top section is the per-stock signal table: every answered `/predict` is stored as
+  the ticker's latest signal (`latest_signal` table in `data/prediction_cache.db`, so it
+  survives restarts) and exposed as `lq45_signal_probability_up`,
+  `lq45_signal_model_probability_up`, `lq45_signal_sentiment` and
+  `lq45_signal_timestamp_seconds`, all with the same labels (ticker, name, sector, signal,
+  model_signal, degraded — `none` when nothing failed) so Grafana merges them into one row
+  per ticker. Ex-members are not exposed. The request-count panels sit in a collapsed
+  "API activity" row because they count answers served, not stocks. On Docker Desktop for
+  Windows Grafana does not notice an edited dashboard file: `docker compose restart grafana`.
 - `app/` — gitignored, holds only a stray `mlflow.db`. Not application code.
 - `data/intraday/`, `data/sentiment/`, `data/prediction_cache.db` are caches;
   `data/raw/stocks.csv` and `data/processed/features.csv` are DVC-tracked.

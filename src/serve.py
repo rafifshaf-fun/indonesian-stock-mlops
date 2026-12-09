@@ -1322,6 +1322,101 @@ except ValueError:
     pass  # already registered by an earlier import of this module
 
 
+# ── Latest signal per ticker (what the dashboard's signal table reads) ────────
+#
+# The request counters say how many BUY answers were served, which is not what a
+# reader of the dashboard wants: *which* stocks are BUY today and how strongly.
+# Every answered prediction is stored here, one row per ticker (the latest wins),
+# in the cache database so it survives a container restart, and exposed per
+# ticker on /metrics.  ``at`` is the epoch second of the prediction, so a panel
+# can show how old each signal is rather than passing yesterday's off as today's.
+
+_SIGNAL_TABLE = (
+    "CREATE TABLE IF NOT EXISTS latest_signal (ticker TEXT PRIMARY KEY, "
+    "signal TEXT, model_signal TEXT, probability_up REAL, probability_model REAL, "
+    "sentiment REAL, degraded TEXT, at REAL)"
+)
+
+
+def _record_signal(response: "PredictResponse") -> None:
+    """Store ``response`` as its ticker's latest signal; a failure only warns."""
+    try:
+        conn = _get_cache_conn()
+        try:
+            with conn:
+                conn.execute(_SIGNAL_TABLE)
+                conn.execute(
+                    "INSERT OR REPLACE INTO latest_signal VALUES (?,?,?,?,?,?,?,?)",
+                    (response.ticker, response.signal_adjusted or response.signal,
+                     response.signal, response.probability_adjusted,
+                     response.probability_up, response.sentiment_score,
+                     ",".join(response.degraded), time.time()))
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Latest signal for %s not stored: %s", response.ticker, exc)
+
+
+def _latest_signals() -> list[tuple]:
+    """Stored signals of the *current* members: an ex-member has no signal."""
+    members = set(get_universe().current_members())
+    conn = _get_cache_conn()
+    try:
+        conn.execute(_SIGNAL_TABLE)
+        rows = conn.execute(
+            "SELECT ticker, signal, model_signal, probability_up, probability_model, "
+            "sentiment, degraded, at FROM latest_signal ORDER BY ticker").fetchall()
+    finally:
+        conn.close()
+    return [row for row in rows if row[0] in members]
+
+
+class _SignalCollector:
+    """One gauge sample per current member with a stored signal, labelled for a table.
+
+    Every family carries the same labels, so Grafana can merge the four queries
+    into one row per ticker.  ``degraded`` is ``none`` rather than empty, because
+    an empty label is indistinguishable from an absent one in PromQL.
+    """
+
+    _HELP = {
+        "lq45_signal_probability_up":
+            "Latest final P(up) per ticker, after the sentiment overlay",
+        "lq45_signal_model_probability_up": "Latest model P(up) per ticker, before sentiment",
+        "lq45_signal_sentiment": "News sentiment score used by the latest signal",
+        "lq45_signal_timestamp_seconds": "When the latest signal was predicted (epoch s)",
+    }
+    _LABELS = ["ticker", "name", "sector", "signal", "model_signal", "degraded"]
+
+    def describe(self):
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation, labels=self._LABELS)
+
+    def collect(self):
+        try:
+            rows = _latest_signals()
+            uni = get_universe()
+        except Exception as exc:
+            logger.warning("Signal gauges omitted from this scrape: %s", exc)
+            return
+        families = {name: GaugeMetricFamily(name, doc, labels=self._LABELS)
+                    for name, doc in self._HELP.items()}
+        for ticker, signal, model_signal, p_final, p_model, sentiment, degraded, at in rows:
+            labels = [ticker, uni.name_of(ticker) or ticker, uni.sector_of(ticker) or "",
+                      signal, model_signal, degraded or "none"]
+            families["lq45_signal_probability_up"].add_metric(labels, p_final)
+            families["lq45_signal_model_probability_up"].add_metric(labels, p_model)
+            families["lq45_signal_sentiment"].add_metric(labels, sentiment)
+            families["lq45_signal_timestamp_seconds"].add_metric(labels, at)
+        yield from families.values()
+
+
+try:
+    REGISTRY.register(_SignalCollector())
+except ValueError:
+    pass
+
+
 @app.get("/cache")
 def cache_status():
     """Show prediction cache status."""
@@ -1400,7 +1495,7 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
             # distribution, which nothing here stores (R5).  The fields are kept
             # for compatibility and the README now says plainly that they are not
             # computed; wiring them is a separate, tested change.
-            return PredictResponse(
+            response = PredictResponse(
                 ticker=request.ticker, prediction=prediction,
                 probability_up=round(probability, 4), signal=signal,
                 sentiment_score=overlay["sentiment_score"],
@@ -1422,6 +1517,8 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
                     request.ticker, cached_row,
                 ),
             )
+            _record_signal(response)
+            return response
 
         # ── Slow path: full pipeline (download + features + cache) ──────
         logger.info("Cache MISS for %s — running full pipeline", request.ticker)
@@ -1481,7 +1578,7 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
         PREDICTION_COUNTER.labels(ticker=request.ticker, signal=signal).inc()
         CONFIDENCE_HISTOGRAM.labels(ticker=request.ticker).observe(probability)
 
-        return PredictResponse(
+        response = PredictResponse(
             ticker=request.ticker,
             prediction=prediction,
             probability_up=round(probability, 4),
@@ -1498,6 +1595,8 @@ async def predict(request: PredictRequest, background_tasks: BackgroundTasks):
                 request.ticker,
             ),
         )
+        _record_signal(response)
+        return response
 
     except HTTPException:
         raise
@@ -1555,7 +1654,7 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
             PREDICTION_COUNTER.labels(ticker=ticker, signal=signal).inc()
             CONFIDENCE_HISTOGRAM.labels(ticker=ticker).observe(probability)
 
-            return PredictResponse(
+            response = PredictResponse(
                 ticker=ticker,
                 prediction=prediction,
                 probability_up=round(probability, 4),
@@ -1572,6 +1671,8 @@ async def predict_batch(request: BatchPredictRequest, background_tasks: Backgrou
                     ticker,
                 ),
             )
+            _record_signal(response)
+            return response
         except HTTPException:
             raise
         except Exception as e:

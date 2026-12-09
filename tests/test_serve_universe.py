@@ -389,3 +389,63 @@ def test_registering_the_cache_collector_runs_no_query(monkeypatch):
     assert {"prediction_cache_tickers_today", "prediction_cache_entries",
             "lq45_current_members"} <= names
     assert calls == [1]
+
+
+def _samples(text, name):
+    """``[(labels, value)]`` for every sample of ``name`` in a Prometheus exposition."""
+    import re
+    out = []
+    for line in text.splitlines():
+        m = re.match(rf"^{name}\{{(.*)\}} (\S+)$", line)
+        if m:
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(1)))
+            out.append((labels, float(m.group(2))))
+    return out
+
+
+def _response(ticker, p_up, p_adj, signal, adjusted, sentiment=0.0, degraded=()):
+    return serve.PredictResponse(
+        ticker=ticker, prediction=int(signal == "BUY"), probability_up=p_up,
+        signal=signal, sentiment_score=sentiment, probability_adjusted=p_adj,
+        signal_adjusted=adjusted, degraded=list(degraded))
+
+
+def test_metrics_carry_each_members_latest_signal(world, tmp_path, monkeypatch):
+    """A reader of the dashboard needs *which* stock is BUY and how strongly.
+
+    The request counters only say how many BUY answers were served.  Each
+    prediction is stored per ticker (the latest wins, and it survives a restart
+    because it lives in the cache database) and exposed as gauges labelled with
+    the ticker, its name and sector, the final and model signals and the degraded
+    components.  Ex-members are left out: a stock that left LQ45 has no signal.
+    """
+    monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "signals.db"))
+    serve._record_signal(_response("B.JK", 0.61, 0.58, "BUY", "BUY"))
+    serve._record_signal(_response("B.JK", 0.71, 0.66, "BUY", "BUY", 0.4))   # replaces
+    serve._record_signal(_response("D.JK", 0.48, 0.52, "SELL", "BUY", 0.3, ["macro"]))
+    serve._record_signal(_response("A.JK", 0.90, 0.90, "BUY", "BUY"))       # ex-member
+
+    text = world.client.get("/metrics").text
+    final = {s[0]["ticker"]: s for s in _samples(text, "lq45_signal_probability_up")}
+    model = {s[0]["ticker"]: s[1] for s in _samples(text, "lq45_signal_model_probability_up")}
+    sentiment = {s[0]["ticker"]: s[1] for s in _samples(text, "lq45_signal_sentiment")}
+    stamps = {s[0]["ticker"]: s[1] for s in _samples(text, "lq45_signal_timestamp_seconds")}
+
+    assert set(final) == {"B.JK", "D.JK"}
+    labels, value = final["B.JK"]
+    assert value == 0.66 and model["B.JK"] == 0.71 and sentiment["B.JK"] == 0.4
+    assert labels["signal"] == "BUY" and labels["model_signal"] == "BUY"
+    assert labels["name"] == world.uni.name_of("B.JK")
+    assert labels["sector"] == world.uni.sector_of("B.JK")
+    assert labels["degraded"] == "none"
+    d_labels, _ = final["D.JK"]
+    assert d_labels["signal"] == "BUY" and d_labels["model_signal"] == "SELL"
+    assert d_labels["degraded"] == "macro"
+    assert set(stamps) == {"B.JK", "D.JK"} and all(v > 1.7e9 for v in stamps.values())
+
+
+def test_no_stored_signal_means_no_signal_samples(world, tmp_path, monkeypatch):
+    monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "empty.db"))
+    text = world.client.get("/metrics").text
+    assert _samples(text, "lq45_signal_probability_up") == []
+    assert _metric(text, "lq45_current_members") == 3

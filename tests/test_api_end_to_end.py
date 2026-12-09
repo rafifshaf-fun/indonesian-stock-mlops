@@ -943,3 +943,14 @@ def test_the_import_wrapper_hides_nothing_else():
     """The one wrapped import captured the one known starlette message, or none."""
     assert set(_IMPORT_WARNINGS) <= {EXPECTED_IMPORT_WARNING}, _IMPORT_WARNINGS
     assert len(_IMPORT_WARNINGS) <= 1, _IMPORT_WARNINGS
+
+
+def test_a_prediction_becomes_the_tickers_latest_signal_on_metrics(api):
+    """The dashboard's signal table is fed by the predict path itself, not a side job."""
+    api.fresh_cache("signal.db")
+    body = api.body()
+    text = api.client.get("/metrics").text
+    line = next(l for l in text.splitlines()
+                if l.startswith("lq45_signal_probability_up{") and f'ticker="{TICKER}"' in l)
+    assert float(line.rsplit(" ", 1)[1]) == body["probability_adjusted"]
+    assert f'signal="{body["signal_adjusted"]}"' in line
