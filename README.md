@@ -22,7 +22,7 @@ This project demonstrates production-grade MLOps practices including **SHAP feat
 | 🔄 **Expanding Walk-Forward CV** | Each fold's training window grows — simulates real-world retraining |
 | 🎯 **XGBoost + LightGBM Ensemble** | Soft-vote blend of XGBoost & LightGBM for better generalization |
 | ⚡ **Parallel Training** | Joblib parallel across all 45 tickers (~15-20 min total) |
-| 📰 **VADER Sentiment Overlay** | NewsAPI headlines → ±10% confidence adjustment in real-time |
+| 📰 **VADER Sentiment Overlay** | newsdata.io news → ±10% confidence adjustment in real-time |
 | 🧠 **SHAP Feature Importance** | Per-ticker feature importance plots logged to MLflow |
 | 💾 **SQLite Prediction Cache** | Sub-second responses after first daily hit |
 | 📡 **Async Metric Seeding** | `aiohttp` parallel POST with exponential backoff to Prometheus |
@@ -39,7 +39,7 @@ flowchart TB
         YH["Yahoo Finance (OHLCV)"]
         FR["FRED API (Macro + Commodities)"]
         BI["Bank Indonesia (BI Rate)"]
-        NA["NewsAPI (Headlines + VADER)"]
+        NA["newsdata.io (News + VADER)"]
     end
 
     subgraph Features["Feature Engineering (174 cols)"]
@@ -105,7 +105,7 @@ flowchart TB
 │   ├── train.py                # XGBoost + LGBM training with SHAP, expanding CV, parallel
 │   ├── serve.py                # FastAPI prediction server with sentiment overlay
 │   ├── backtest.py             # Walk-forward backtesting engine
-│   ├── news_sentiment.py       # NewsAPI + VADER sentiment analysis
+│   ├── news_sentiment.py       # newsdata.io + VADER sentiment analysis
 │   └── config.py               # Single source of truth: tickers, sectors, feature flags
 ├── cli.py                      # Unified CLI (predict, backtest, sentiment, train, serve, status, list)
 ├── data/
@@ -145,7 +145,7 @@ cd indonesian-stock-mlops
 # Copy and edit .env (never commit this file)
 # Add keys for optional features:
 #   FRED_API_KEY    → macro/commodity data (https://fred.stlouisfed.org)
-#   NEWSAPI_KEY     → news sentiment scores (https://newsapi.org)
+#   NEWSAPI_KEY     → news sentiment scores (https://newsdata.io)
 ```
 
 ### 3. Start the stack
@@ -310,7 +310,7 @@ python cli.py list                               # List all tickers by sector
 | Yahoo Finance | OHLCV, PE/PB, market cap, ROE, USD/IDR | Daily |
 | FRED API | WTI oil, gold, coal, nickel, VIX, US 10Y | Daily |
 | Bank Indonesia | BI 7-Day Reverse Repo Rate | Per meeting |
-| NewsAPI | English + Indonesian news headlines | Per request |
+| newsdata.io | English news headlines (last 48 hours on the free plan) | Per request |
 | VADER | Lexicon-based sentiment on headlines | Per request |
 
 ---
@@ -324,7 +324,7 @@ python cli.py list                               # List all tickers by sector
 - **Calibration** — none. A calibration step was present but never ran (it called a name that does not exist, and its `except Exception` hid the `NameError`), so it has been removed. Probabilities are the model's raw `predict_proba` output; re-adding calibration is a separate, tested change.
 - **Parallel Training** — `--parallel` flag uses joblib across all 45 tickers (~15-20 min)
 - **Features** — 174 raw → 60 after SHAP pruning
-- **Sentiment overlay** — ±10% adjustment from VADER news sentiment via NewsAPI; a failed fetch is reported in the response's `degraded` list rather than being read as neutral sentiment
+- **Sentiment overlay** — ±10% adjustment from VADER news sentiment via newsdata.io; a failed fetch is reported in the response's `degraded` list rather than being read as neutral sentiment
 - **Drift Detection** — not computed. `drift_warning` and `drift_score` are retained on the response for compatibility and are currently always `false` and `0.0`; wiring PSI needs a reference distribution and has not been done.
 
 ### Training Options
@@ -346,7 +346,7 @@ python cli.py list                               # List all tickers by sector
 | `ict_suite` | true | 25 ICT Smart Money Concepts features |
 | `volume_profile` | true | 20 intraday volume profile features |
 | `market_context` | true | 15 market/cross-stock features |
-| `news_sentiment` | true | VADER sentiment from NewsAPI |
+| `news_sentiment` | true | VADER sentiment from newsdata.io |
 | `fred_macro` | true | FRED macro indicators |
 | `bi_rate` | true | Bank Indonesia rate scraping |
 | `google_trends` | true | Google Trends sentiment |

@@ -1,5 +1,5 @@
 """
-News Sentiment Feature — NewsAPI + VADER sentiment analysis.
+News Sentiment Feature — newsdata.io + VADER sentiment analysis.
 
 Fetches daily news headlines for each ticker and computes sentiment scores.
 Adds as a feature during feature engineering.
@@ -12,7 +12,8 @@ Usage:
 Requires:
     pip install vaderSentiment
     pip install nltk
-    NEWSAPI_KEY environment variable (get free key at https://newsapi.org)
+    NEWSAPI_KEY environment variable, holding a newsdata.io key
+    (get a free key at https://newsdata.io)
 """
 
 import sys, os
@@ -25,7 +26,7 @@ import pandas as pd
 import numpy as np
 import requests
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 import json
 from typing import NamedTuple, Optional
 
@@ -57,7 +58,7 @@ class SentimentResult(NamedTuple):
     ``0.0`` has two entirely different meanings — "the headlines VADER read were
     neutral" and "there was no news product at all" — and this module reported
     both as the same float.  The serving overlay built its ``degraded`` list on
-    that ambiguity, so a missing ``NEWSAPI_KEY``, a dead NewsAPI endpoint, a 429
+    that ambiguity, so a missing ``NEWSAPI_KEY``, a dead newsdata.io endpoint, a 429
     and an absent ``vaderSentiment`` all arrived as a clean neutral reading, with
     no warning (F8).
 
@@ -80,11 +81,22 @@ class SentimentResult(NamedTuple):
 #: distinct and specific rather than one shared "sentiment failed".
 NO_NEWSAPI_KEY = "NEWSAPI_KEY is not set"
 NO_VADER = "vaderSentiment is not installed"
-NEWSAPI_RATE_LIMITED = "NewsAPI rate limit reached (HTTP 429)"
+NEWSDATA_KEY_REJECTED = "newsdata.io rejected the API key (HTTP 401)"
+NEWSDATA_PLAN_DENIED = "newsdata.io plan does not allow this request (HTTP 403)"
+NEWSDATA_RATE_LIMITED = "newsdata.io rate limit reached (HTTP 429)"
+NEWSDATA_CREDITS_EXHAUSTED = "newsdata.io daily credits exhausted (HTTP 429)"
+
+#: ``results.code`` values newsdata.io sends with an HTTP 429.  The status alone
+#: cannot tell a rate limit (try again in minutes) from spent daily credits (try
+#: again tomorrow), so the code decides.
+_RATE_LIMIT_CODES = {"RateLimitExceeded", "TooManyRequests"}
+_CREDIT_CODES = {"ApiLimitExceeded", "ApiKeyLimitExceeded"}
 
 # ── Configuration ─────────────────────────────────────────────────────────────
 NEWSAPI_KEY = os.environ.get("NEWSAPI_KEY", "")
-NEWSAPI_URL = "https://newsapi.org/v2/everything"
+NEWSDATA_URL = "https://newsdata.io/api/1/latest"
+NEWSDATA_MAX_QUERY = 100   # q is capped at 100 characters
+NEWSDATA_PAGE_SIZE = 10    # free-plan maximum for ``size``
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "sentiment")
 CACHE_TTL_HOURS = 6
 
@@ -171,112 +183,116 @@ def analyze_sentiment(texts: list) -> float:
 
 # ── News Fetching ─────────────────────────────────────────────────────────────
 
-def _fetch_news_with_reason(ticker: str, days_back: int = 3) -> "tuple[list, Optional[str]]":
-    """Fetch recent news headlines, and say why there are none when there are none.
+def _search_term(ticker: str) -> str:
+    """The query for a ticker: a keyword override, else the company name."""
+    term = TICKER_KEYWORDS.get(ticker)
+    if term is None:
+        try:
+            term = get_universe().name_of(ticker)
+        except Exception:
+            term = ticker.replace(".JK", "")
+    return term[:NEWSDATA_MAX_QUERY]
 
-    ``fetch_news`` is the headline-only view of this function.  The reason it
-    returns is what lets a caller tell "NewsAPI answered and had nothing" from
-    "NewsAPI never answered" — the distinction every failure mode used to be
-    collapsed into, because all of them ended as an empty list and therefore as
-    a ``0.0`` score.
 
-    Args:
-        ticker: Stock ticker (e.g. 'BBCA.JK')
-        days_back: How many days of news to fetch
+def _error_code(body) -> str:
+    """``results.code`` from a newsdata.io error body, or '' if there is none."""
+    results = body.get("results") if isinstance(body, dict) else None
+    if isinstance(results, dict):
+        return str(results.get("code") or "")
+    return ""
+
+
+def _fetch_news_with_reason(ticker: str) -> "tuple[list, Optional[str]]":
+    """Fetch recent news text from newsdata.io, and say why there is none when there is none.
+
+    One request per ticker: 45 members per 6-hour cache window stays inside the
+    free plan (200 credits a day, 30 requests per 15 minutes).  The key travels
+    in the ``X-ACCESS-KEY`` header so it never appears in a URL, a log line or an
+    exception message.
 
     Returns:
-        ``(headlines, reason)``.  ``reason`` is ``None`` only when the endpoint
-        answered and produced at least one headline; otherwise it names the
-        failure (no key, rate limit, endpoint error, or no articles).
+        ``(texts, reason)``.  Each text is an article's title followed by its
+        description when it has one.  ``reason`` is ``None`` only when the
+        endpoint answered with at least one usable article; otherwise it names
+        the failure.  ``Retry-After`` is reported in the reason, never slept on.
     """
     if not NEWSAPI_KEY:
         logger.debug("No NEWSAPI_KEY set — skipping news fetch for %s", ticker)
         return [], NO_NEWSAPI_KEY
 
-    search_term = TICKER_KEYWORDS.get(ticker, ticker.replace(".JK", ""))
-    from_date = (datetime.now() - timedelta(days=days_back)).strftime("%Y-%m-%d")
+    try:
+        r = requests.get(
+            NEWSDATA_URL,
+            params={"q": _search_term(ticker), "language": "en", "size": NEWSDATA_PAGE_SIZE},
+            headers={"X-ACCESS-KEY": NEWSAPI_KEY},
+            timeout=10,
+        )
+    except Exception as e:
+        return [], f"newsdata.io request failed ({type(e).__name__}: {e})"
 
-    # Try multiple search strategies
-    strategies = [
-        # Strategy 1: English keywords
-        {"q": search_term, "language": "en"},
-        # Strategy 2: Ticker name, any language
-        {"q": ticker.replace(".JK", "")},
-        # Strategy 3: Broader company name, English
-        {"q": search_term.split()[0] if " " in search_term else search_term, "language": "en"},
-    ]
-
-    endpoint_error: Optional[str] = None
-    answered_without_articles = False
-    for strategy in strategies:
+    status = r.status_code
+    if status != 200:
         try:
-            r = requests.get(NEWSAPI_URL, params={
-                "q": strategy["q"],
-                "from": from_date,
-                "sortBy": "publishedAt",
-                "apiKey": NEWSAPI_KEY,
-                "pageSize": 10,
-                **{k: v for k, v in strategy.items() if k != "q"},
-            }, timeout=10)
-        except Exception as e:
-            endpoint_error = f"NewsAPI request failed ({type(e).__name__}: {e})"
-            continue
+            code = _error_code(r.json())
+        except Exception:
+            code = ""
+        if status == 401:
+            return [], NEWSDATA_KEY_REJECTED
+        if status == 403:
+            return [], NEWSDATA_PLAN_DENIED
+        if status in (400, 422):
+            return [], f"newsdata.io bad request (HTTP {status}, code {code or 'none'})"
+        if status == 429:
+            retry = (getattr(r, "headers", None) or {}).get("Retry-After")
+            suffix = f"; Retry-After {retry}" if retry else ""
+            if code in _RATE_LIMIT_CODES:
+                logger.warning("newsdata.io rate limited for %s", ticker)
+                return [], NEWSDATA_RATE_LIMITED + suffix
+            if code in _CREDIT_CODES:
+                logger.warning("newsdata.io daily credits exhausted (%s)", ticker)
+                return [], NEWSDATA_CREDITS_EXHAUSTED + suffix
+            return [], (f"newsdata.io returned HTTP 429 with unrecognised code "
+                        f"{code or 'none'}{suffix}")
+        return [], f"newsdata.io returned HTTP {status}"
 
-        if r.status_code == 429:
-            logger.warning("NewsAPI rate limited for %s", ticker)
-            return [], NEWSAPI_RATE_LIMITED
-        if r.status_code != 200:
-            # 401/403 (bad or revoked key) and 5xx land here, and every one of
-            # them used to be indistinguishable from a quiet news day.
-            endpoint_error = f"NewsAPI returned HTTP {r.status_code}"
-            continue
+    try:
+        data = r.json()
+    except Exception as e:
+        return [], f"newsdata.io returned unparseable JSON ({type(e).__name__}: {e})"
 
-        try:
-            data = r.json()
-        except Exception as e:
-            endpoint_error = f"NewsAPI returned unparseable JSON ({type(e).__name__}: {e})"
-            continue
+    if not isinstance(data, dict) or data.get("status") == "error":
+        return [], f"newsdata.io reported an error in a 200 response (code {_error_code(data) or 'none'})"
 
-        articles = data.get("articles", [])
-        headlines = [a.get("title", "") for a in articles if a.get("title")]
-        if headlines:
-            logger.debug("Found %d articles for %s (strategy: %s)",
-                        len(headlines), ticker, strategy)
-            return headlines, None
-        answered_without_articles = True
+    results = data.get("results")
+    articles = results if isinstance(results, list) else []
+    texts = []
+    for a in articles:
+        title = (a.get("title") or "").strip()
+        description = (a.get("description") or "").strip()
+        text = f"{title}. {description}" if title and description else (title or description)
+        if text:
+            texts.append(text)
+    if texts:
+        logger.debug("Found %d articles for %s", len(texts), ticker)
+        return texts, None
 
-    logger.debug("No articles found for %s with any strategy", ticker)
-
-    if endpoint_error is not None:
-        return [], f"{endpoint_error} for {ticker} (every search strategy failed)"
-    if answered_without_articles:
-        # A 200 with no usable titles is not a neutral reading: VADER was never
-        # given a headline to score, so the 0.0 that follows is an absent
-        # measurement.  Naming it is what keeps the fallback from passing as one.
-        return [], (f"NewsAPI returned no articles for {ticker} "
-                    f"(all {len(strategies)} search strategies, HTTP 200)")
-    return [], f"no search strategy produced a result for {ticker}"
+    # A 200 with nothing to score is not a neutral reading: VADER was never given
+    # text, so the 0.0 that follows is an absent measurement.
+    return [], f"newsdata.io returned no articles for {ticker} (HTTP 200)"
 
 
-def fetch_news(ticker: str, days_back: int = 3) -> list:
-    """Fetch recent news headlines for a ticker via NewsAPI.
-
-    Tries English keywords first, then falls back to ticker name search,
-    then tries without language filter for Indonesian-language coverage.
+def fetch_news(ticker: str) -> list:
+    """Fetch recent news text for a ticker via newsdata.io.
 
     The headline-only view of :func:`_fetch_news_with_reason`: an empty list
     here carries no explanation, so a caller that must tell an unavailable
     source from a quiet one wants that function instead.
 
-    Args:
-        ticker: Stock ticker (e.g. 'BBCA.JK')
-        days_back: How many days of news to fetch
-
     Returns:
-        List of headline text strings, or empty list on failure.
+        List of article text strings (title plus description), or empty on failure.
     """
-    headlines, _reason = _fetch_news_with_reason(ticker, days_back)
-    return headlines
+    texts, _reason = _fetch_news_with_reason(ticker)
+    return texts
 
 
 # ── Caching ───────────────────────────────────────────────────────────────────
@@ -368,7 +384,7 @@ def get_all_sentiments(tickers: list = None, force_refresh: bool = False,
     Args:
         tickers: List of tickers (default: current LQ45 members)
         force_refresh: Bypass cache
-        rate_limit_delay: Seconds between API calls (NewsAPI free tier: 100/day)
+        rate_limit_delay: Seconds between API calls (newsdata.io free plan: 30 requests per 15 minutes)
 
     Returns:
         dict of {ticker: sentiment_data}
@@ -457,8 +473,8 @@ if __name__ == "__main__":
 
     if not NEWSAPI_KEY:
         print("=" * 60)
-        print("NewsAPI key not found! Set NEWSAPI_KEY environment variable.")
-        print("Get a free key at: https://newsapi.org")
+        print("newsdata.io key not found! Set NEWSAPI_KEY environment variable.")
+        print("Get a free key at: https://newsdata.io")
         print("")
         print("Testing with sample headlines instead (no API key)...")
         print("=" * 60)

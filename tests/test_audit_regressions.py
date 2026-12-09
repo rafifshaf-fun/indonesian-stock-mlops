@@ -1268,8 +1268,8 @@ def _healthy_news(monkeypatch, cache_dir):
     monkeypatch.setattr(news_sentiment, "_sentiment_analyzer", None)
     monkeypatch.setattr(
         news_sentiment, "requests",
-        types.SimpleNamespace(get=lambda url, params=None, timeout=None: _FakeResponse(
-            200, {"articles": [{"title": "Bank BCA profit rises"}]}
+        types.SimpleNamespace(get=lambda url, params=None, headers=None, timeout=None: _FakeResponse(
+            200, {"status": "success", "results": [{"title": "Bank BCA profit rises"}]}
         )),
     )
     return news_sentiment

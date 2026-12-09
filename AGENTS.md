@@ -85,6 +85,9 @@ Python 3.11, local venv at `venv/`.
   endpoint, a 429 and an absent `vaderSentiment` as it does for neutral news, and
   raises for none of them. An `except` around it is dead code — that was F8. The
   reason is one distinct string per mode, so a 429 is not reported as a dead key.
+  News comes from newsdata.io (`NEWSAPI_KEY` holds its key, sent in the `X-ACCESS-KEY`
+  header): one request per ticker per 6-hour cache window, against a free plan of 200
+  credits/day and 30 requests per 15 minutes; a 429 is told apart by `results.code`.
   "Omitted" means the argument was *not passed*: `build_features`'s
   `google_trend`, `vp_features` and `idx_fundamentals` default to the sentinel
   `features.pipeline._NOT_SUPPLIED`, so an explicit `None` — a deliberate

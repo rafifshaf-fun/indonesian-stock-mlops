@@ -12,7 +12,7 @@ run succeeded.**
   explains — a raw text scan is the landmine Task 1.5 left in place.
 * **A dead news API was indistinguishable from neutral news.**  The sentiment
   overlay caught an exception out of the fetcher, but the fetcher catches every
-  exception itself and returns ``0.0``, so ``predict`` presented a dead NewsAPI
+  exception itself and returns ``0.0``, so ``predict`` presented a dead newsdata.io
   endpoint, a missing key, a 429 and an absent ``vaderSentiment`` as a clean
   neutral reading.  ``PredictResponse`` now carries ``degraded``, and the overlay
   reads ``features.fetchers.fetch_news_sentiment_status`` — the seam that says
@@ -401,8 +401,8 @@ class _FakeResponse:
 
 
 def _articles(*titles):
-    """A NewsAPI success body carrying one article per title."""
-    return {"articles": [{"title": title} for title in titles]}
+    """A newsdata.io success body carrying one article per title."""
+    return {"status": "success", "results": [{"title": title} for title in titles]}
 
 
 def _fake_newsapi(monkeypatch, *responses):
@@ -410,14 +410,14 @@ def _fake_newsapi(monkeypatch, *responses):
 
     ``fetch_news`` uses exactly one attribute of ``requests`` — ``get`` — so the
     stand-in is that attribute and nothing else.  Responses are consumed in call
-    order and the last repeats, because the function tries up to three search
+    order and the last repeats, because the function once tried up to three search
     strategies; one response therefore covers every strategy, which is what the
     "endpoint answered with no articles" case needs.
     """
     queue = list(responses)
     calls = []
 
-    def get(url, params=None, timeout=None):
+    def get(url, params=None, headers=None, timeout=None):
         calls.append(params)
         return queue.pop(0) if len(queue) > 1 else queue[0]
 
@@ -461,7 +461,7 @@ def _mode_dead_endpoint(monkeypatch):
     monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "test-key")
     _vader_present(monkeypatch)
 
-    def refuse(url, params=None, timeout=None):
+    def refuse(url, params=None, headers=None, timeout=None):
         raise ConnectionError("connection refused")
 
     monkeypatch.setattr(news_sentiment, "requests", types.SimpleNamespace(get=refuse))
@@ -470,13 +470,13 @@ def _mode_dead_endpoint(monkeypatch):
 def _mode_rejected_key(monkeypatch):
     monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "test-key")
     _vader_present(monkeypatch)
-    _fake_newsapi(monkeypatch, _FakeResponse(401, {"status": "error"}))
+    _fake_newsapi(monkeypatch, _FakeResponse(401, {"status": "error", "results": {"code": "Unauthorized"}}))
 
 
 def _mode_rate_limited(monkeypatch):
     monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "test-key")
     _vader_present(monkeypatch)
-    _fake_newsapi(monkeypatch, _FakeResponse(429))
+    _fake_newsapi(monkeypatch, _FakeResponse(429, {"status": "error", "results": {"code": "RateLimitExceeded"}}))
 
 
 def _mode_no_vader(monkeypatch):
@@ -490,7 +490,7 @@ def _mode_no_vader(monkeypatch):
 def _mode_no_articles(monkeypatch):
     monkeypatch.setattr(news_sentiment, "NEWSAPI_KEY", "test-key")
     _vader_present(monkeypatch)
-    _fake_newsapi(monkeypatch, _FakeResponse(200, {"articles": []}))
+    _fake_newsapi(monkeypatch, _FakeResponse(200, {"status": "success", "results": []}))
 
 
 #: The reason each failure mode must be named with.  Written as literals rather
@@ -500,12 +500,12 @@ def _mode_no_articles(monkeypatch):
 #: the literals back to the module's own constants.
 NO_NEWSAPI_KEY_REASON = "NEWSAPI_KEY is not set"
 NO_VADER_REASON = "vaderSentiment is not installed"
-RATE_LIMITED_REASON = "NewsAPI rate limit reached (HTTP 429)"
+RATE_LIMITED_REASON = "newsdata.io rate limit reached (HTTP 429)"
 
 FAILURE_MODES = [
     pytest.param(_mode_no_key, NO_NEWSAPI_KEY_REASON, id="no-newsapi-key"),
     pytest.param(_mode_dead_endpoint, "ConnectionError", id="dead-endpoint"),
-    pytest.param(_mode_rejected_key, "NewsAPI returned HTTP 401", id="rejected-key"),
+    pytest.param(_mode_rejected_key, "newsdata.io rejected the API key (HTTP 401)", id="rejected-key"),
     pytest.param(_mode_rate_limited, RATE_LIMITED_REASON, id="rate-limited"),
     pytest.param(_mode_no_vader, NO_VADER_REASON, id="no-vader"),
     pytest.param(_mode_no_articles, "returned no articles", id="no-articles"),
@@ -516,7 +516,7 @@ def test_the_reason_constants_are_what_the_tests_expect():
     """The mode table above is tied to the module's own reason strings."""
     assert news_sentiment.NO_NEWSAPI_KEY == NO_NEWSAPI_KEY_REASON
     assert news_sentiment.NO_VADER == NO_VADER_REASON
-    assert news_sentiment.NEWSAPI_RATE_LIMITED == RATE_LIMITED_REASON
+    assert news_sentiment.NEWSDATA_RATE_LIMITED == RATE_LIMITED_REASON
 
 
 @pytest.fixture
