@@ -9,7 +9,7 @@ import pandas as pd
 import numpy as np
 import yfinance as yf
 from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import Any, List, Optional
 import uvicorn
 from prometheus_fastapi_instrumentator import Instrumentator
@@ -42,7 +42,7 @@ from features.pipeline import build_features
 from features.schema import FeatureSchemaError, align_to_schema
 from model_store import ModelNotFound, load_model_for, load_model_index
 from universe import get_universe
-from market_calendar import wib_today
+from market_calendar import is_trading_day, wib_today
 
 logger = get_logger(__name__)
 
@@ -397,7 +397,7 @@ def _cache_put(ticker: str, feature_row: pd.Series, schema: list[str],
         with conn:
             conn.execute("INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?)",
                          (ticker, str(window), _cache_schema_hash(schema),
-                          str(date.today()), payload))
+                          str(wib_today()), payload))
     finally:
         conn.close()
 
@@ -405,6 +405,10 @@ def _cache_put(ticker: str, feature_row: pd.Series, schema: list[str],
 def _cache_get(ticker: str, schema: list[str],
                window: str = CACHE_WINDOW_DEFAULT) -> pd.Series | None:
     """Return ``ticker``'s cached feature row for today, or ``None``.
+
+    "Today" is the WIB date (:func:`market_calendar.wib_today`) for the write,
+    the read and the ``/cache`` count alike -- the same day membership is judged
+    on.  ``date.today()`` in the UTC container is the previous day until 07:00 WIB.
 
     ``None`` covers every way the cache cannot answer: no entry, an entry from
     another day, another window, or a schema that fingerprints differently from
@@ -428,7 +432,7 @@ def _cache_get(ticker: str, schema: list[str],
         row = conn.execute(
             "SELECT features FROM cache WHERE ticker = ? AND window = ? "
             "AND schema_hash = ? AND date = ?",
-            (ticker, str(window), key, str(date.today())),
+            (ticker, str(window), key, str(wib_today())),
         ).fetchone()
     finally:
         conn.close()
@@ -674,10 +678,16 @@ def _require_servable(ticker: str) -> None:
             detail=f"{ticker} joins LQ45 on {min(future).isoformat()}; "
                    "predictions start then",
         )
-    ends = [s.end for s in spells if s.end is not None]
+    last_day = max(s.end for s in spells if s.end is not None)
+    # The removal takes effect on the next trading day; universe validation
+    # guarantees a review row with exactly that effective date.
+    effective = last_day + timedelta(days=1)
+    while not is_trading_day(effective):
+        effective += timedelta(days=1)
     raise HTTPException(
         status_code=404,
-        detail=f"{ticker} left LQ45 on {max(ends).isoformat()}; predictions stopped",
+        detail=f"{ticker} was last an LQ45 member on {last_day.isoformat()} "
+               f"(removed effective {effective.isoformat()}); predictions stopped",
     )
 
 
@@ -955,11 +965,27 @@ def build_inference_features(df: pd.DataFrame, ticker: str,
 # API MODELS
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def normalise_ticker(text: str) -> str:
+    """``" bbca "`` / ``"BBCA"`` / ``"bbca.jk"`` -> ``"BBCA.JK"``: the universe's spelling."""
+    ticker = str(text).strip().upper()
+    return ticker if ticker.endswith(".JK") else f"{ticker}.JK"
+
+
 class PredictRequest(BaseModel):
     ticker: str
 
+    @field_validator("ticker")
+    @classmethod
+    def _normalise(cls, value: str) -> str:
+        return normalise_ticker(value)
+
 class BatchPredictRequest(BaseModel):
     tickers: List[str]
+
+    @field_validator("tickers")
+    @classmethod
+    def _normalise(cls, value: List[str]) -> List[str]:
+        return [normalise_ticker(t) for t in value]
 
 class PredictResponse(BaseModel):
     ticker: str
@@ -1240,7 +1266,7 @@ def _cache_counts() -> tuple[int, int, int]:
     try:
         row = conn.execute(
             "SELECT COUNT(DISTINCT ticker) FROM cache WHERE date = ? AND window = ?",
-            (str(date.today()), CACHE_WINDOW_DEFAULT),
+            (str(wib_today()), CACHE_WINDOW_DEFAULT),
         ).fetchone()
         cached_count = row[0] if row else 0
         total = conn.execute("SELECT COUNT(*) FROM cache").fetchone()[0]
@@ -1258,23 +1284,36 @@ class _CacheCollector:
     panels then show "No data", never a fabricated zero.
     """
 
+    _HELP = {
+        "prediction_cache_tickers_today":
+            "Distinct current-window tickers with a cached prediction today",
+        "prediction_cache_entries": "Rows stored in the prediction cache",
+        "lq45_current_members": "Current LQ45 members served by the API",
+    }
+
+    def describe(self):
+        """The metric names, without a query.
+
+        Without this method the auto-describing global ``REGISTRY`` calls
+        ``collect()`` at registration, i.e. at ``import serve``, which opened
+        (and created) ``data/prediction_cache.db`` and loaded the universe.
+        """
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation)
+
     def collect(self):
         try:
             cached_today, total, n_members = _cache_counts()
         except Exception as exc:
             logger.warning("Cache gauges omitted from this scrape: %s", exc)
             return
-        yield GaugeMetricFamily(
-            "prediction_cache_tickers_today",
-            "Distinct current-window tickers with a cached prediction today",
-            value=cached_today,
-        )
-        yield GaugeMetricFamily(
-            "prediction_cache_entries", "Rows stored in the prediction cache", value=total
-        )
-        yield GaugeMetricFamily(
-            "lq45_current_members", "Current LQ45 members served by the API", value=n_members
-        )
+        values = {
+            "prediction_cache_tickers_today": cached_today,
+            "prediction_cache_entries": total,
+            "lq45_current_members": n_members,
+        }
+        for name, documentation in self._HELP.items():
+            yield GaugeMetricFamily(name, documentation, value=values[name])
 
 
 try:

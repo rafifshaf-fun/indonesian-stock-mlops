@@ -67,7 +67,8 @@ REVIEWS = [
 ]
 
 UNKNOWN_DETAIL = "Unknown ticker {t}: it has never been an LQ45 member"
-LEFT_DETAIL = "{t} left LQ45 on {d}; predictions stopped"
+LEFT_DETAIL = ("{t} was last an LQ45 member on {d} (removed effective {e}); "
+               "predictions stopped")
 JOINS_DETAIL = "{t} joins LQ45 on {d}; predictions start then"
 NO_MODEL_DETAIL = "{t} is an LQ45 member but has no trained model yet"
 
@@ -130,7 +131,20 @@ def test_unknown_ticker_is_refused_with_its_own_reason(world):
 def test_an_ex_member_is_refused_with_the_date_it_left(world):
     r = world.client.post("/predict", json={"ticker": "A.JK"})
     assert r.status_code == 404
-    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09", e="2026-01-12")
+    assert world.downloads == []
+
+
+def test_request_tickers_are_normalised_before_the_membership_check(world):
+    for spelling in ("b", "B", " b.jk ", "B.JK"):
+        r = world.client.post("/predict", json={"ticker": spelling})
+        assert r.status_code == 404
+        assert _detail(r) == NO_MODEL_DETAIL.format(t="B.JK"), spelling
+    r = world.client.post("/predict", json={"ticker": "a"})
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09", e="2026-01-12")
+    r = world.client.post("/predict/batch", json={"tickers": ["b", "a.jk"]})
+    assert r.status_code == 404
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09", e="2026-01-12")
     assert world.downloads == []
 
 
@@ -164,7 +178,7 @@ def test_the_switch_happens_on_the_effective_day_without_a_restart(world):
 
     # And the leaver goes the other way across the same boundary.
     still = world.client.post("/predict", json={"ticker": "A.JK"})
-    assert _detail(still) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    assert _detail(still) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09", e="2026-01-12")
     world.clock.today = date(2026, 1, 9)
     assert _detail(world.client.post("/predict", json={"ticker": "A.JK"})) == \
         NO_MODEL_DETAIL.format(t="A.JK")
@@ -181,7 +195,7 @@ def test_tickers_lists_current_members(world):
 def test_batch_with_an_ex_member_returns_404_naming_it(world):
     r = world.client.post("/predict/batch", json={"tickers": ["B.JK", "A.JK"]})
     assert r.status_code == 404
-    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09")
+    assert _detail(r) == LEFT_DETAIL.format(t="A.JK", d="2026-01-09", e="2026-01-12")
     # A servable ticker listed before the refused one: the batch is refused up
     # front, so nothing at all reaches the network.
     assert world.downloads == []
@@ -332,7 +346,10 @@ def test_metrics_expose_the_cache_figures_cache_reports(world, tmp_path, monkeyp
     under two schemas), one stale row from yesterday, three current members.
     """
     monkeypatch.setattr(serve, "PRED_CACHE_DB", str(tmp_path / "metrics.db"))
-    today = str(serve.date.today())
+    # The world's frozen WIB day (2026-01-12), never the wall clock: the cache's
+    # day is the WIB date membership uses, so a run across midnight cannot split
+    # the rows written here from the count read below.
+    today = str(world.clock())
     conn = serve._get_cache_conn()
     rows = [
         ("B.JK", serve.CACHE_WINDOW_DEFAULT, "s1", today, "{}"),
@@ -351,3 +368,24 @@ def test_metrics_expose_the_cache_figures_cache_reports(world, tmp_path, monkeyp
     assert _metric(text, "prediction_cache_tickers_today") == status["cached_today"]
     assert _metric(text, "prediction_cache_entries") == status["total_cached"] == 4
     assert _metric(text, "lq45_current_members") == status["total_tickers"] == 3
+
+
+def test_registering_the_cache_collector_runs_no_query(monkeypatch):
+    """``REGISTRY.register`` at ``import serve`` must not open the cache database.
+
+    A collector without ``describe()`` is collected once at registration by an
+    auto-describing registry (the global ``REGISTRY`` is one), which ran
+    ``_cache_counts`` -- creating ``data/prediction_cache.db`` and loading the
+    universe -- as a side effect of importing the module.
+    """
+    from prometheus_client import CollectorRegistry
+
+    calls = []
+    monkeypatch.setattr(serve, "_cache_counts", lambda: calls.append(1) or (0, 0, 0))
+    registry = CollectorRegistry(auto_describe=True)
+    registry.register(serve._CacheCollector())
+    assert calls == []
+    names = {m.name for m in registry.collect()}
+    assert {"prediction_cache_tickers_today", "prediction_cache_entries",
+            "lq45_current_members"} <= names
+    assert calls == [1]
