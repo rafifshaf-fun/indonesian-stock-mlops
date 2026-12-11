@@ -42,9 +42,11 @@ jobs:
       # only find nothing, and build_model_index.py refuses an empty index by design.
       # The committed mlruns/1/models/model_index.json is the index; it is rebuilt on
       # the machine that trains (see AGENTS.md, weekly retrain).
-      - name: Upgrade MLflow DB schema
-        run: mlflow db upgrade sqlite:///mlflow.db
-
+      #
+      # No "mlflow db upgrade" either: mlflow.db is not in git, so a runner starts
+      # without one, and the upgrade migrates an existing database only (on a missing
+      # one it fails with "no such table: metrics"). Training creates the database at
+      # the current schema the first time it opens the tracking store.
       - name: Train models & log to MLflow
         env:
           CI: "true"
