@@ -37,9 +37,11 @@ jobs:
           FRED_API_KEY: ${{ secrets.FRED_API_KEY }}
         run: python scripts/ci_features.py
 
-      - name: Build model index
-        run: python scripts/build_model_index.py
-
+      # No "build model index" step: a runner has no model folders (mlruns/ artifacts
+      # are not in git) and CI-mode training logs no models, so a rebuild here can
+      # only find nothing, and build_model_index.py refuses an empty index by design.
+      # The committed mlruns/1/models/model_index.json is the index; it is rebuilt on
+      # the machine that trains (see AGENTS.md, weekly retrain).
       - name: Upgrade MLflow DB schema
         run: mlflow db upgrade sqlite:///mlflow.db
 
